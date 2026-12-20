@@ -136,6 +136,9 @@ fun CandidatesRow(modifier: Modifier = Modifier) {
     }
 }
 
+private val AutoCommitAttributesTrue = mapOf("auto-commit" to 1)
+private val AutoCommitAttributesFalse = mapOf("auto-commit" to 0)
+
 @Composable
 private fun CandidateItem(
     candidate: SuggestionCandidate,
@@ -152,7 +155,11 @@ private fun CandidateItem(
     } else {
         FlorisImeUi.SmartbarCandidateWord
     }.elementName
-    val attributes = mapOf("auto-commit" to if (candidate.isEligibleForAutoCommit) 1 else 0)
+    val attributes = if (candidate.isEligibleForAutoCommit) {
+        AutoCommitAttributesTrue
+    } else {
+        AutoCommitAttributesFalse
+    }
     val selector = if (isPressed) SnyggSelector.PRESSED else SnyggSelector.NONE
 
     SnyggRow(

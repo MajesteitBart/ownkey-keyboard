@@ -148,7 +148,7 @@ private fun SmartbarMainRow(
 
     val smartbarLayout by prefs.smartbar.layout.collectAsState()
     val flipToggles by prefs.smartbar.flipToggles.collectAsState()
-    val sharedActionsExpanded by prefs.smartbar.sharedActionsExpanded.collectAsState()
+    val sharedActionsExpanded by nlpManager.sharedActionsExpandedFlow.collectAsState()
     val extendedActionsExpanded by prefs.smartbar.extendedActionsExpanded.collectAsState()
     val actionArrangement by prefs.smartbar.actionArrangement.collectAsState()
 
@@ -163,7 +163,11 @@ private fun SmartbarMainRow(
     val audioSessionCoordinator by context.audioSessionCoordinator()
     val audioLevelHistorySampler by context.audioLevelHistorySampler()
     val voxtralDictationManager by context.voxtralDictationManager()
-    val audioSession by audioSessionCoordinator.state.collectAsState()
+    val audioSession by remember(audioSessionCoordinator) {
+        audioSessionCoordinator.state
+            .map { it?.copy(measuredLevel = 0f) }
+            .distinctUntilChanged()
+    }.collectAsState(initial = audioSessionCoordinator.state.value?.copy(measuredLevel = 0f))
     // Kept as State and read only inside the waveform's draw pass, so the twenty samples a second
     // published while recording redraw one canvas instead of recomposing the whole smartbar.
     val audioLevels = audioLevelHistorySampler.state.collectAsState()
@@ -230,9 +234,7 @@ private fun SmartbarMainRow(
                 if (/* was */ sharedActionsExpanded) {
                     keyboardManager.activeState.isActionsOverflowVisible = false
                 }
-                scope.launch {
-                    prefs.smartbar.sharedActionsExpanded.set(!sharedActionsExpanded)
-                }
+                nlpManager.setSharedActionsExpanded(!sharedActionsExpanded)
             },
             modifier = Modifier.sizeIn(maxHeight = FlorisImeSizing.smartbarHeight).aspectRatio(1f)
         ) {

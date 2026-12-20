@@ -244,6 +244,27 @@ class NgramLatinScorerTest : FunSpec({
         if (plain.indexOf("thing") >= 0) index shouldBeLessThanOrEqual plain.indexOf("thing")
     }
 
+    test("precomputed personal continuations boost candidates in a single pass without per-word fallback") {
+        var fallbackCalls = 0
+        val singlePass = object : LatinScoringHooks by LatinScoringHooks.None {
+            override suspend fun personalContinuationsAfter(previousWord: String): Map<String, Double> {
+                return if (previousWord == "the") mapOf("thing" to 1.0) else emptyMap()
+            }
+
+            override suspend fun personalContinuationScore(previousWord: String, candidateWord: String): Double {
+                fallbackCalls++
+                return 0.0
+            }
+        }
+        val plain = benchmark.score(BenchmarkData.enOnly(), "thi", "I like the thi").map { it.word }
+        val personal = AutocorrectBenchmark(scorer, BenchmarkPolicies.default(), singlePass)
+            .score(BenchmarkData.enOnly(), "thi", "I like the thi").map { it.word }
+        fallbackCalls shouldBe 0
+        val index = personal.indexOf("thing")
+        index shouldNotBe -1
+        if (plain.indexOf("thing") >= 0) index shouldBeLessThanOrEqual plain.indexOf("thing")
+    }
+
     test("AC-012: after 'ik' the predictions are Dutch words") {
         val predictions = scorer.predictNextWords(BenchmarkData.nlOnly(), "ik ", true, 3).shouldNotBeNull().map { it.word }
         predictions.size shouldBe 3

@@ -43,6 +43,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.patrickgold.florisboard.BuildConfig
 import dev.patrickgold.florisboard.R
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
@@ -117,10 +120,14 @@ internal fun DictationSettings(
     val showOrukeet = BuildConfig.ORUKEET_INTERNAL || controller.compatible || selected == TranscriptionBackend.ORUKEET.preference
     val cloudEndpointValid = isUsableCloudEndpoint(cloudEndpointUrl)
     val cloudProvider = cloudProviderName(cloudEndpointUrl) ?: stringRes(R.string.settings__ai__status__custom_server)
-    LaunchedEffect(state.transferPhase, state.allowMobileData) {
-        while (state.transferPhase == ModelPhase.WAITING_FOR_NETWORK) {
-            waitReason = ModelDownloadNetwork.waitReason(context, state.allowMobileData)
-            delay(2000)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, state.transferPhase, state.allowMobileData) {
+        if (state.transferPhase != ModelPhase.WAITING_FOR_NETWORK) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (state.transferPhase == ModelPhase.WAITING_FOR_NETWORK) {
+                waitReason = ModelDownloadNetwork.waitReason(context, state.allowMobileData)
+                delay(2000)
+            }
         }
     }
     fun perform(block: suspend () -> Unit) {

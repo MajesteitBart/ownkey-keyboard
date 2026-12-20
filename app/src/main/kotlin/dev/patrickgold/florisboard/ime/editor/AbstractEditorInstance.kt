@@ -57,10 +57,6 @@ abstract class AbstractEditorInstance(context: Context) {
         private const val NumCharsAfterCursor: Int = 128
         private const val NumCharsSafeMarginBeforeCursor: Int = 128
         //private const val NumCharsSafeMarginAfterCursor: Int = 0
-
-        private const val CursorUpdateAll: Int =
-            InputConnection.CURSOR_UPDATE_MONITOR or InputConnection.CURSOR_UPDATE_IMMEDIATE
-        private const val CursorUpdateNone: Int = 0
     }
 
     private val keyboardManager by context.keyboardManager()
@@ -107,7 +103,6 @@ abstract class AbstractEditorInstance(context: Context) {
         activeInfo = editorInfo
         activeCursorCapsMode = editorInfo.initialCapsMode
         activeContent = EditorContent.Unspecified
-        currentInputConnection()?.requestCursorUpdates(CursorUpdateAll)
     }
 
     open fun handleStartInputView(editorInfo: FlorisEditorInfo, isRestart: Boolean) {
@@ -228,7 +223,6 @@ abstract class AbstractEditorInstance(context: Context) {
 
     open fun handleFinishInput() {
         reset()
-        currentInputConnection()?.requestCursorUpdates(CursorUpdateNone)
     }
 
     protected open fun reset() {

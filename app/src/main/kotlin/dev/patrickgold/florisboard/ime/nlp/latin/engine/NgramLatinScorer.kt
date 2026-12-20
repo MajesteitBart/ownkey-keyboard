@@ -173,10 +173,28 @@ internal class NgramLatinScorer(
             nameBonus(rawInput, request.textBeforeSelection) +
             (if (!protectsShorthand && ChatShorthand.contains(mainInput)) shorthandKeepBonus else 0.0)
 
-        var result = engine.suggest(context, rawInput, touches, isProtected, isBlocked, literalBonus = literalBonus)
-        // The user's own word pairs: scored for the words the engine considers, then the engine decides again with them.
+        // The user's own word pairs: when the hook provides all continuations for the previous word upfront,
+        // apply them in a single engine.suggest() pass instead of running the decoder twice per keystroke.
         val previous = context.words.lastOrNull()
-        if (previous != null) {
+        val precomputedContinuations = if (previous != null && hooks !== LatinScoringHooks.None) {
+            hooks.personalContinuationsAfter(previous)
+        } else {
+            emptyMap()
+        }
+        val singlePassBoost: ((String) -> Double)? = if (!precomputedContinuations.isNullOrEmpty()) {
+            { word ->
+                val continuation = precomputedContinuations[word] ?: 0.0
+                if (continuation > 0.0) ln(1.0 + PersonalContinuationWeight * continuation) else 0.0
+            }
+        } else {
+            null
+        }
+        var result = engine.suggest(
+            context, rawInput, touches, isProtected, isBlocked,
+            contextBoost = singlePassBoost,
+            literalBonus = literalBonus,
+        )
+        if (previous != null && precomputedContinuations == null) {
             val boosts = HashMap<String, Double>()
             val words = LinkedHashSet<String>()
             result.candidates.forEach { words.add(it.word) }

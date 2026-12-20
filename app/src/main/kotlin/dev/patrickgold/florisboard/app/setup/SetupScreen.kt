@@ -20,6 +20,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,6 +47,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import dev.patrickgold.florisboard.R
 import dev.patrickgold.florisboard.app.FlorisAppActivity
@@ -92,6 +97,8 @@ import org.florisboard.lib.compose.stringRes
 
 private val StatusCircleSize = 28.dp
 private val StepFocusShape = RoundedCornerShape(20.dp)
+private const val EnableImePollIntervalMs = 250L
+private const val EnableImeReturnTimeoutMs = 120_000L
 
 @Composable
 fun SetupScreen() = FlorisScreen {
@@ -169,6 +176,8 @@ private fun FlorisScreenScope.content(
     val stepState = rememberSaveable(saver = FlorisStepState.Saver) {
         FlorisStepState.new(init = autoStep())
     }
+    var awaitingImeEnable by rememberSaveable { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     content {
         LaunchedEffect(
@@ -181,30 +190,61 @@ private fun FlorisScreenScope.content(
             stepState.setCurrentAuto(autoStep())
         }
 
-        // Return from the system IME enabler activity as soon as Ownkey becomes enabled.
-        LaunchedEffect(Unit) {
-            while (true) {
-                delay(200L)
-                val isEnabled = InputMethodUtils.isFlorisboardEnabled(context)
-                if (stepState.getCurrentAuto().value == Steps.EnableIme.id &&
-                    stepState.getCurrentManual().value == -1 &&
-                    !isFlorisBoardEnabled &&
-                    !isFlorisBoardSelected &&
-                    isEnabled
-                ) {
-                    context.launchActivity(FlorisAppActivity::class) {
-                        it.flags = (Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-                            or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                            or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    }
+        DisposableEffect(lifecycleOwner, awaitingImeEnable) {
+            if (!awaitingImeEnable) return@DisposableEffect onDispose { }
+            var leftForeground = false
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_STOP -> leftForeground = true
+                    Lifecycle.Event.ON_RESUME -> if (leftForeground) awaitingImeEnable = false
+                    else -> Unit
                 }
             }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
+
+        // Return from the system IME enabler activity as soon as Ownkey becomes enabled, bounded to
+        // the short window after tapping the enable button so Setup never polls forever in Recents.
+        LaunchedEffect(awaitingImeEnable, isFlorisBoardEnabled) {
+            if (!awaitingImeEnable || isFlorisBoardEnabled) {
+                awaitingImeEnable = false
+                return@LaunchedEffect
+            }
+            val deadline = SystemClock.elapsedRealtime() + EnableImeReturnTimeoutMs
+            while (SystemClock.elapsedRealtime() < deadline) {
+                delay(EnableImePollIntervalMs)
+                if (InputMethodUtils.isFlorisboardEnabled(context)) {
+                    awaitingImeEnable = false
+                    if (stepState.getCurrentAuto().value == Steps.EnableIme.id &&
+                        stepState.getCurrentManual().value == -1 &&
+                        !isFlorisBoardSelected
+                    ) {
+                        context.launchActivity(FlorisAppActivity::class) {
+                            it.flags = (Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                                or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        }
+                    }
+                    return@LaunchedEffect
+                }
+            }
+            awaitingImeEnable = false
         }
 
         SetupContent(
             context = context,
             stepState = stepState,
-            steps = steps(context, navController, requestMicrophone, requestNotification, scope),
+            steps = steps(
+                context = context,
+                navController = navController,
+                requestMicrophone = requestMicrophone,
+                requestNotification = requestNotification,
+                scope = scope,
+                onOpenImeEnabler = { awaitingImeEnable = true },
+            ),
         )
     }
 }
@@ -387,6 +427,7 @@ private fun PreferenceUiScope<FlorisPreferenceModel>.steps(
     requestMicrophone: ManagedActivityResultLauncher<String, Boolean>,
     requestNotification: ManagedActivityResultLauncher<String, Boolean>,
     scope: CoroutineScope,
+    onOpenImeEnabler: () -> Unit,
 ): List<SetupStep> {
     val notNow = stringRes(R.string.setup__not_now)
     return listOfNotNull(
@@ -395,7 +436,10 @@ private fun PreferenceUiScope<FlorisPreferenceModel>.steps(
             title = stringRes(R.string.setup__enable_ime__title),
             body = stringRes(R.string.setup__enable_ime__description),
             actionLabel = stringRes(R.string.setup__enable_ime__open_settings_btn),
-            onAction = { InputMethodUtils.showImeEnablerActivity(context) },
+            onAction = {
+                onOpenImeEnabler()
+                InputMethodUtils.showImeEnablerActivity(context)
+            },
         ),
         SetupStep(
             id = Steps.SelectIme.id,

@@ -53,7 +53,6 @@ open class LifecycleInputMethodService : InputMethodService(),
         super.onCreate()
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
     }
 
     fun installViewTreeOwners() {
@@ -66,19 +65,26 @@ open class LifecycleInputMethodService : InputMethodService(),
     @CallSuper
     override fun onWindowShown() {
         super.onWindowShown()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+            // Advances CREATED -> STARTED -> RESUMED, resuming Compose's WindowRecomposer frame clock.
+            lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+        }
     }
 
     @CallSuper
     override fun onWindowHidden() {
         super.onWindowHidden()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            // Drops RESUMED -> STARTED -> CREATED so ON_STOP pauses Compose's WindowRecomposer while hidden.
+            lifecycleRegistry.currentState = Lifecycle.State.CREATED
+        }
     }
 
     @CallSuper
     override fun onDestroy() {
         super.onDestroy()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+            lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
+        }
     }
 }

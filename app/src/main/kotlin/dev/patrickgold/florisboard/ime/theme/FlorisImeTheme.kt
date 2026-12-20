@@ -23,7 +23,6 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
@@ -34,6 +33,8 @@ import dev.patrickgold.florisboard.ime.window.LocalWindowController
 import dev.patrickgold.florisboard.keyboardManager
 import dev.patrickgold.florisboard.themeManager
 import dev.patrickgold.jetpref.datastore.model.collectAsState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.florisboard.lib.snygg.ui.ProvideSnyggTheme
 import org.florisboard.lib.snygg.ui.rememberSnyggTheme
 
@@ -54,14 +55,21 @@ fun FlorisImeTheme(content: @Composable () -> Unit) {
         FlorisAssetResolver(context, activeThemeInfo)
     }
     val snyggTheme = rememberSnyggTheme(activeThemeInfo.stylesheet, assetResolver)
-    val windowSpec by windowController.activeWindowSpec.collectAsState()
-    val fontScale by remember { derivedStateOf { windowSpec.fontScale } }
+    val fontScale by remember(windowController) {
+        windowController.activeWindowSpec.map { it.fontScale }.distinctUntilChanged()
+    }.collectAsState(initial = windowController.activeWindowSpec.value.fontScale)
 
-    val state by keyboardManager.activeState.collectAsState()
-    val attributes = mapOf(
-        FlorisImeUi.Attr.Mode to state.keyboardMode.toString(),
-        FlorisImeUi.Attr.ShiftState to state.inputShiftState.toString(),
-    )
+    val rootStyleKey by remember(keyboardManager) {
+        keyboardManager.activeState
+            .map { it.keyboardMode to it.inputShiftState }
+            .distinctUntilChanged()
+    }.collectAsState(initial = keyboardManager.activeState.value.let { it.keyboardMode to it.inputShiftState })
+    val attributes = remember(rootStyleKey) {
+        mapOf(
+            FlorisImeUi.Attr.Mode to rootStyleKey.first.toString(),
+            FlorisImeUi.Attr.ShiftState to rootStyleKey.second.toString(),
+        )
+    }
 
     MaterialTheme {
         CompositionLocalProvider(

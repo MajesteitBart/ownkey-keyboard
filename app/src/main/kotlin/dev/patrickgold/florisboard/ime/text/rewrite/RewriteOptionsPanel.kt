@@ -104,6 +104,8 @@ import dev.patrickgold.florisboard.voiceRewriteUiController
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.florisboard.lib.compose.pluralsRes
 import org.florisboard.lib.compose.stringRes
@@ -614,7 +616,11 @@ private fun BoxScope.VoiceCaptureBody(
     val context = LocalContext.current
     val audioSessionCoordinator by context.audioSessionCoordinator()
     val audioLevelHistorySampler by context.audioLevelHistorySampler()
-    val audioSession by audioSessionCoordinator.state.collectAsState()
+    val audioSession by remember(audioSessionCoordinator) {
+        audioSessionCoordinator.state
+            .map { it?.copy(measuredLevel = 0f) }
+            .distinctUntilChanged()
+    }.collectAsState(initial = audioSessionCoordinator.state.value?.copy(measuredLevel = 0f))
     // Read only in the waveform's draw pass, so level samples never recompose the panel.
     val levels = audioLevelHistorySampler.state.collectAsState()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }

@@ -102,6 +102,15 @@ class NlpManager(context: Context) {
             _activeCandidatesFlow.value = v
         }
 
+    // Transient UI state for shared smartbar actions; kept in memory so candidate transitions do not
+    // rewrite the JetPref datastore file to flash on every word.
+    private val _sharedActionsExpandedFlow = MutableStateFlow(true)
+    val sharedActionsExpandedFlow = _sharedActionsExpandedFlow.asStateFlow()
+
+    fun setSharedActionsExpanded(expanded: Boolean) {
+        _sharedActionsExpandedFlow.value = expanded
+    }
+
     val debugOverlaySuggestionsInfos = LruCache<Long, Pair<String, SpellingResult>>(10)
     var debugOverlayVersion = MutableStateFlow(0)
 
@@ -512,10 +521,7 @@ class NlpManager(context: Context) {
         }*/
         val isSelection = editorInstance.activeContent.selection.isSelectionMode
         val isExpanded = list1.isNullOrEmpty() && list2.isNullOrEmpty() || isSelection
-        scope.launch {
-            prefs.smartbar.sharedActionsExpandWithAnimation.set(false)
-            prefs.smartbar.sharedActionsExpanded.set(isExpanded)
-        }
+        setSharedActionsExpanded(isExpanded)
     }
 
     fun addToDebugOverlay(word: String, info: SpellingResult) {
@@ -540,7 +546,7 @@ class NlpManager(context: Context) {
         }
 
         suspend fun destroyIfNecessary() {
-            if (isInstanceAlive.getAndSet(true)) provider.destroy()
+            if (isInstanceAlive.getAndSet(false)) provider.destroy()
         }
     }
 

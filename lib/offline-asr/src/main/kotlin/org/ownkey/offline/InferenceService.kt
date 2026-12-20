@@ -233,7 +233,7 @@ class InferenceService : Service() {
         }
         active = false
         main.removeCallbacks(idle)
-        main.postDelayed(idle, ModelCatalog.IDLE_RETENTION_MS)
+        main.postDelayed(idle, IDLE_FALLBACK_MS)
     }
 
     /**
@@ -275,7 +275,7 @@ class InferenceService : Service() {
         if (state == "ok" || (state == "error" && failure != LocalAsrFailure.BUSY)) {
             active = live != null
             main.removeCallbacks(idle)
-            if (!active) main.postDelayed(idle, ModelCatalog.IDLE_RETENTION_MS)
+            if (!active) main.postDelayed(idle, IDLE_FALLBACK_MS)
         }
         runCatching {
             reply.send(Message.obtain(null, EVENT).apply {
@@ -326,6 +326,8 @@ class InferenceService : Service() {
         private const val CANCEL_DEADLINE_MS = 2_000L
         /** A 30 s decode takes a few seconds; one still running after this is stuck. */
         private const val STALE_DECODE_LIMIT_MS = 10_000L
+        /** Safety net behind InferenceConnection's client-side idle unbind so an orphaned process still exits. */
+        private const val IDLE_FALLBACK_MS = ModelCatalog.IDLE_RETENTION_MS + 5_000L
         private const val TAG = "OwnkeyAsr"
     }
 }

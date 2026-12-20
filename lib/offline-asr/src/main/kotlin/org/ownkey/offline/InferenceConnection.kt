@@ -26,8 +26,12 @@ class InferenceConnection(context: Context) {
     private var connecting: CompletableDeferred<Unit>? = null
     private var requestStartedAt = 0L
     private var liveId = 0L
+    private var lastAppendedSamples = 0L
     private var liveUpdate: ((LiveUpdate) -> Unit)? = null
     private var liveFailure: ((LocalAsrException) -> Unit)? = null
+    private val idleUnload = Runnable {
+        if (pending == null && liveId == 0L && binding != null) disconnect(kill = false)
+    }
     private val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
         val data = message.data
         if (data.getLong("request") == nextRequest && binding != null) {
@@ -47,6 +51,7 @@ class InferenceConnection(context: Context) {
                         // A live session failed between updates, before anyone asked for the final text.
                         val failure = liveFailure
                         endLive()
+                        if (binding != null) scheduleIdleUnload()
                         _state.value = RuntimeState.FAILED
                         failure?.invoke(data.failure())
                     }
@@ -65,6 +70,7 @@ class InferenceConnection(context: Context) {
     private suspend fun request(modelId: String, audio: ParcelFileDescriptor?, hotwords: String): String = withContext(Dispatchers.Main.immediate) {
         if (!mutex.tryLock()) throw LocalAsrException(LocalAsrFailure.BUSY)
         requestStartedAt = SystemClock.elapsedRealtime()
+        main.removeCallbacks(idleUnload)
         try {
             withTimeout(REQUEST_TIMEOUT_MS) {
                 connect()
@@ -95,6 +101,7 @@ class InferenceConnection(context: Context) {
                     throw LocalAsrException(failure, detail)
                 }
                 _state.value = RuntimeState.READY
+                scheduleIdleUnload()
                 result.getString("text").orEmpty()
             }
         } catch (_: TimeoutCancellationException) {
@@ -105,7 +112,10 @@ class InferenceConnection(context: Context) {
         } catch (error: CancellationException) {
             disconnect(kill = true)
             throw error
-        } finally { mutex.unlock() }
+        } finally {
+            mutex.unlock()
+            if (binding != null && !mutex.isLocked && liveId == 0L) scheduleIdleUnload()
+        }
     }
 
     /**
@@ -142,6 +152,7 @@ class InferenceConnection(context: Context) {
         audio.use {
             if (!mutex.tryLock()) throw LocalAsrException(LocalAsrFailure.BUSY)
             requestStartedAt = SystemClock.elapsedRealtime()
+            main.removeCallbacks(idleUnload)
             try {
                 connect()
             } catch (error: Throwable) {
@@ -150,6 +161,7 @@ class InferenceConnection(context: Context) {
             }
             val id = ++nextRequest
             liveId = id
+            lastAppendedSamples = 0L
             liveUpdate = onUpdate
             liveFailure = onFailure
             onStarted(id)
@@ -174,6 +186,8 @@ class InferenceConnection(context: Context) {
     internal fun appendLive(id: Long, samples: Long) {
         main.post {
             if (liveId != id) return@post
+            if (samples - lastAppendedSamples < LIVE_APPEND_MIN_SAMPLES) return@post
+            lastAppendedSamples = samples
             runCatching {
                 remote?.send(Message.obtain(null, InferenceService.LIVE_APPEND).apply {
                     data = Bundle().apply { putLong("request", id); putLong(InferenceService.KEY_SAMPLES, samples) }
@@ -217,7 +231,10 @@ class InferenceConnection(context: Context) {
             if (liveId == id) disconnect(kill = true)
             throw cancel
         } finally {
-            if (liveId == id) endLive()
+            if (liveId == id) {
+                endLive()
+                if (binding != null) scheduleIdleUnload()
+            }
         }
     }
 
@@ -239,6 +256,7 @@ class InferenceConnection(context: Context) {
             val waiting = pending
             pending = null
             endLive()
+            if (binding != null) scheduleIdleUnload()
             waiting?.invoke(Bundle().apply { putString("state", "error"); putString("failure", LocalAsrFailure.CANCELLED.name) })
         }
     }
@@ -247,9 +265,15 @@ class InferenceConnection(context: Context) {
         if (Looper.myLooper() == Looper.getMainLooper()) action() else main.post(action)
     }
 
+    private fun scheduleIdleUnload() {
+        main.removeCallbacks(idleUnload)
+        main.postDelayed(idleUnload, ModelCatalog.IDLE_RETENTION_MS)
+    }
+
     private fun endLive() {
         if (liveId == 0L) return
         liveId = 0L
+        lastAppendedSamples = 0L
         liveUpdate = null
         liveFailure = null
         mutex.unlock()
@@ -306,18 +330,24 @@ class InferenceConnection(context: Context) {
     private fun elapsedMs(): Long = SystemClock.elapsedRealtime() - requestStartedAt
 
     private fun disconnect(kill: Boolean) {
+        main.removeCallbacks(idleUnload)
         nextRequest++
         val old = binding
+        val pid = processId
+        val remoteEndpoint = remote
         binding = null
-        if (kill) {
-            runCatching { remote?.send(Message.obtain(null, InferenceService.CANCEL)) }
-            processId?.takeIf { it != Process.myPid() }?.let { Process.killProcess(it) }
-        }
         remote = null; processId = null; pending = null
         endLive()
         connecting?.completeExceptionally(LocalAsrException(LocalAsrFailure.PROCESS_DIED))
         connecting = null
+        if (kill) {
+            runCatching { remoteEndpoint?.send(Message.obtain(null, InferenceService.CANCEL)) }
+        }
+        // Unbind before killing so ActivityManager does not record a bound BIND_AUTO_CREATE crash.
         if (old != null) runCatching { context.unbindService(old) }
+        if (kill) {
+            pid?.takeIf { it != Process.myPid() }?.let { Process.killProcess(it) }
+        }
         _state.value = RuntimeState.UNLOADED
     }
 
@@ -334,6 +364,8 @@ class InferenceConnection(context: Context) {
         const val TAG = "OwnkeyAsr"
         const val REQUEST_TIMEOUT_MS = 90_000L
         const val FINISH_TIMEOUT_MS = 30_000L
+        /** 400 ms at 16 kHz; divides InferenceService's 800 ms preview cadence cleanly while cutting IPC 4x. */
+        const val LIVE_APPEND_MIN_SAMPLES = 6_400L
     }
 }
 

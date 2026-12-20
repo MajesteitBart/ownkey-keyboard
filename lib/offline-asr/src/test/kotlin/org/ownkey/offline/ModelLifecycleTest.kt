@@ -182,6 +182,42 @@ class ModelLifecycleTest {
         } finally { outside.deleteRecursively() }
     }
 
+    @Test fun `reconcile uses verification stamp on cold start and rejects tampering or symlinked stamps`() = fixture { store, root ->
+        install(store); store.commit("test-v1")
+        val dir = store.modelDirectory("test-v1")
+        val stamp = File(dir, ".verified")
+        assertTrue(stamp.isFile)
+
+        // Removing the stamp (upgrade from an older build) falls back to full SHA-256 and recreates it.
+        assertTrue(stamp.delete())
+        val upgraded = ModelStore(root, store.catalog)
+        upgraded.reconcile()
+        assertEquals("test-v1", upgraded.currentId)
+        assertTrue(stamp.isFile)
+
+        // Symlinked stamp cannot short-circuit verification: even with matching size/mtime, tampering fails SHA-256.
+        val modelFile = File(dir, entry().name)
+        val originalMtime = Files.getLastModifiedTime(modelFile.toPath())
+        val outsideStamp = File(root, "outside-stamp").apply { writeText(stamp.readText()) }
+        assertTrue(stamp.delete())
+        Files.createSymbolicLink(stamp.toPath(), outsideStamp.toPath())
+        modelFile.writeBytes(ByteArray(payload.size))
+        Files.setLastModifiedTime(modelFile.toPath(), originalMtime)
+        val symlinked = ModelStore(root, store.catalog)
+        symlinked.reconcile()
+        assertNull(symlinked.currentId)
+
+        // Restore valid payload and verify explicit verify() catches same-size tampering and invalidates the stamp.
+        modelFile.writeBytes(payload)
+        upgraded.reconcile()
+        assertEquals("test-v1", upgraded.currentId)
+        assertTrue(stamp.isFile && !Files.isSymbolicLink(stamp.toPath()))
+        modelFile.writeBytes(ByteArray(payload.size))
+        assertFalse(upgraded.verify("test-v1"))
+        assertNull(upgraded.currentId)
+        assertFalse(stamp.exists())
+    }
+
     @Test fun `unknown or unsafe model metadata is rejected`() {
         assertFailsWith<IllegalArgumentException> { ModelFile("encoder.part", 1, "0".repeat(64)) }
         assertFailsWith<IllegalArgumentException> { ModelFile("encoder.etag", 1, "0".repeat(64)) }
