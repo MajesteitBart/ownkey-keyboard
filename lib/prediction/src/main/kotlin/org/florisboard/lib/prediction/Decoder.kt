@@ -416,6 +416,8 @@ class Decoder(private val config: EngineConfig) {
             val iHi = if (sameLengthAtMaxEdit) minOf(n - 1, d) else minOf(n - 1, d + e)
             // Process shortest suffixes first (largest i -> shallowest target depth).
             for (i in iHi downTo iLo) {
+                val targetDepth = d + (n - i)
+                if (targetDepth > maxDepth) break
                 val c0 = row[i * w + e]
                 val finalCost = c0 + suffixLiteral[i]
                 if (finalCost > maxCostMaxEdit) continue
@@ -424,7 +426,6 @@ class Decoder(private val config: EngineConfig) {
                 val sLo = (packed ushr 32).toInt()
                 val sHi = packed.toInt()
                 if (sLo >= sHi) continue
-                val targetDepth = d + (n - i)
                 val sOwn = lex.keyLength(sLo) == targetDepth
                 if (sOwn) out.addFull(sLo, finalCost, e)
                 if (needSub && sHi - sLo > (if (sOwn) 1 else 0)) {

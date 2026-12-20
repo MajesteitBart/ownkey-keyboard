@@ -196,7 +196,7 @@ def run_stage1(args: argparse.Namespace) -> None:
     tokens_seen = 0
     best_score = -1.0
     if args.resume and os.path.exists(args.resume):
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
         model.load_state_dict(ckpt["state_dict"])
         model.set_dropout(args.dropout)
         start_step = 0 if args.reset_schedule else int(ckpt.get("step", 0))
@@ -319,7 +319,7 @@ def run_stage1(args: argparse.Namespace) -> None:
                     raw = np.array(arr_w16[bidx * b16 : (bidx + 1) * b16], dtype=np.int64)
                 T = 16
 
-            x = torch.from_numpy(raw[:, :T])
+            x = torch.from_numpy(raw[:, :T]).clone()
             y = torch.from_numpy(raw[:, 1 : T + 1])
             valid = (y != PAD_ID) & (y >= 4)
             x[x == PAD_ID] = UNK_ID

@@ -290,7 +290,7 @@ class OknrTorchModel(nn.Module):
 
     @classmethod
     def from_checkpoint(cls, ckpt_path: str | os.PathLike[str], sparse_emb: bool = False) -> tuple["OknrTorchModel", dict]:
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         cfg = ckpt["config"]
         model = cls(**cfg, sparse_emb=sparse_emb)
         model.load_state_dict(ckpt["state_dict"])

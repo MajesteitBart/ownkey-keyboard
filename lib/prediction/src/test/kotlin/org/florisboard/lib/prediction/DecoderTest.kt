@@ -201,6 +201,20 @@ class DecoderTest : FunSpec({
             }
         }
     }
+
+    test("exact-suffix fast path enforces maxDepthOverride when shorter than literal input") {
+        val lex = Lexicon.build(
+            UnigramListModel.fromCounts(
+                "en",
+                listOf("hello" to 500L, "helloworld" to 100L, "help" to 400L, "he" to 300L),
+            ),
+        )
+        val ch = Channel.build("hello", spatial, null)
+        val out = DecodeResult()
+        decoder.decode(lex, ch, maxEdits = 0, out = out, includeSubtrees = true, maxDepthOverride = 3)
+        out.fullCount shouldBe 0
+        out.subtreeCount shouldBe 0
+    }
 })
 
 /**
