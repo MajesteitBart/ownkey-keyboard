@@ -102,9 +102,9 @@ class NlpManager(context: Context) {
             _activeCandidatesFlow.value = v
         }
 
-    // Transient UI state for shared smartbar actions; kept in memory so candidate transitions do not
-    // rewrite the JetPref datastore file to flash on every word.
-    private val _sharedActionsExpandedFlow = MutableStateFlow(true)
+    // Transient UI state for shared smartbar actions; seeded from preference and kept in memory so
+    // candidate transitions do not rewrite the JetPref datastore file to flash on every word.
+    private val _sharedActionsExpandedFlow = MutableStateFlow(prefs.smartbar.sharedActionsExpanded.get())
     val sharedActionsExpandedFlow = _sharedActionsExpandedFlow.asStateFlow()
 
     fun setSharedActionsExpanded(expanded: Boolean) {

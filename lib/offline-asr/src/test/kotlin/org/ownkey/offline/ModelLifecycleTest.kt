@@ -188,6 +188,14 @@ class ModelLifecycleTest {
         val stamp = File(dir, ".verified")
         assertTrue(stamp.isFile)
 
+        // Warm cold start with a valid stamp uses the fast path and does not rewrite the stamp file.
+        val pinnedStampMtime = java.nio.file.attribute.FileTime.fromMillis(1_700_000_000_000L)
+        Files.setLastModifiedTime(stamp.toPath(), pinnedStampMtime)
+        val fastStart = ModelStore(root, store.catalog)
+        fastStart.reconcile()
+        assertEquals("test-v1", fastStart.currentId)
+        assertEquals(pinnedStampMtime, Files.getLastModifiedTime(stamp.toPath()))
+
         // Removing the stamp (upgrade from an older build) falls back to full SHA-256 and recreates it.
         assertTrue(stamp.delete())
         val upgraded = ModelStore(root, store.catalog)
@@ -216,6 +224,19 @@ class ModelLifecycleTest {
         assertFalse(upgraded.verify("test-v1"))
         assertNull(upgraded.currentId)
         assertFalse(stamp.exists())
+
+        // A symlinked model directory must never let verify() delete a .verified file outside the model root.
+        val outsideDir = Files.createTempDirectory("ownkey-outside-verify").toFile()
+        try {
+            val outsideVerified = File(outsideDir, ".verified").apply { writeText("keep") }
+            assertTrue(dir.deleteRecursively())
+            Files.createSymbolicLink(dir.toPath(), outsideDir.toPath())
+            assertFalse(upgraded.verify("test-v1"))
+            assertTrue(outsideVerified.isFile)
+        } finally {
+            Files.deleteIfExists(dir.toPath())
+            outsideDir.deleteRecursively()
+        }
     }
 
     @Test fun `unknown or unsafe model metadata is rejected`() {

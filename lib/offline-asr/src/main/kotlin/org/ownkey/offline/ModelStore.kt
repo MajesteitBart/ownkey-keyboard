@@ -45,8 +45,11 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
         val valid = verifyDirectory(directory, release)
         if (valid) {
             writeVerificationStamp(directory, release)
-        } else {
-            runCatching { stampFile(directory).delete() }
+        } else if (isSafeDirectory(directory)) {
+            val stamp = stampFile(directory)
+            if (!Files.isSymbolicLink(stamp.toPath())) {
+                runCatching { stamp.delete() }
+            }
         }
         synchronized(lock) {
             if (valid) verified.add(id) else {

@@ -57,6 +57,7 @@ class PersonalNgramModel(
 
     private val bigrams = HashMap<String, Int>()
     private val continuationsByPrev = HashMap<String, HashMap<String, Int>>()
+    private val cachedContinuationScores = HashMap<String, Map<String, Double>>()
     private val trigrams = HashMap<String, Int>()
 
     /** How often each word was typed and kept (only while autocorrect was on). Stored next to the pairs. */
@@ -82,6 +83,7 @@ class PersonalNgramModel(
 
         bigrams.merge(prev1 + KEY_SEPARATOR + word, 1, Int::plus)
         continuationsByPrev.getOrPut(prev1) { HashMap() }.merge(word, 1, Int::plus)
+        cachedContinuationScores.remove(prev1)
         if (evictIfNecessary(bigrams, maxBigrams)) {
             rebuildContinuationsIndex()
         }
@@ -129,16 +131,19 @@ class PersonalNgramModel(
     }
 
     /**
-     * Returns a snapshot of all learned continuation scores following [prev1], or [emptyMap] when none exist.
+     * Returns an immutable cached snapshot of all learned continuation scores following [prev1], or [emptyMap] when
+     * none exist. Rebuilt lazily only after [prev1] changes, avoiding per-keystroke map allocations.
      */
     fun continuationsAfter(prev1: String): Map<String, Double> {
         if (prev1.isBlank()) return emptyMap()
+        cachedContinuationScores[prev1]?.let { return it }
         val followers = continuationsByPrev[prev1] ?: return emptyMap()
         if (followers.isEmpty()) return emptyMap()
         val result = HashMap<String, Double>(followers.size * 2)
         for ((word, count) in followers) {
             result[word] = count.toDouble() / (2.0 + count.toDouble())
         }
+        cachedContinuationScores[prev1] = result
         return result
     }
 
@@ -166,12 +171,14 @@ class PersonalNgramModel(
     fun clear() {
         bigrams.clear()
         continuationsByPrev.clear()
+        cachedContinuationScores.clear()
         trigrams.clear()
         wordCounts.clear()
     }
 
     private fun rebuildContinuationsIndex() {
         continuationsByPrev.clear()
+        cachedContinuationScores.clear()
         for ((key, count) in bigrams) {
             val split = key.indexOf(KEY_SEPARATOR)
             if (split <= 0 || split + 1 >= key.length) continue

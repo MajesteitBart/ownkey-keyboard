@@ -208,20 +208,16 @@ private fun FlorisScreenScope.content(
 
         // Return from the system IME enabler activity as soon as Ownkey becomes enabled, bounded to
         // the short window after tapping the enable button so Setup never polls forever in Recents.
-        LaunchedEffect(awaitingImeEnable, isFlorisBoardEnabled) {
-            if (!awaitingImeEnable || isFlorisBoardEnabled) {
-                awaitingImeEnable = false
-                return@LaunchedEffect
-            }
+        // Keyed only on awaitingImeEnable so an observed isFlorisBoardEnabled flip cannot cancel
+        // the return launch before it fires.
+        LaunchedEffect(awaitingImeEnable) {
+            if (!awaitingImeEnable) return@LaunchedEffect
             val deadline = SystemClock.elapsedRealtime() + EnableImeReturnTimeoutMs
             while (SystemClock.elapsedRealtime() < deadline) {
                 delay(EnableImePollIntervalMs)
                 if (InputMethodUtils.isFlorisboardEnabled(context)) {
                     awaitingImeEnable = false
-                    if (stepState.getCurrentAuto().value == Steps.EnableIme.id &&
-                        stepState.getCurrentManual().value == -1 &&
-                        !isFlorisBoardSelected
-                    ) {
+                    if (!InputMethodUtils.isFlorisboardSelected(context)) {
                         context.launchActivity(FlorisAppActivity::class) {
                             it.flags = (Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
                                 or Intent.FLAG_ACTIVITY_SINGLE_TOP

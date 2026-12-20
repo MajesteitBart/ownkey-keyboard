@@ -156,12 +156,14 @@ class PersonalNgramModelTest : FunSpec({
         restored.restore(model.snapshotBigrams(), model.snapshotTrigrams(), model.snapshotWordCounts())
         restored.continuationsAfter("kind") shouldBe afterKind
 
-        // Trigger bigram eviction and verify continuations index stays synchronized.
+        // Trigger bigram eviction and verify continuations index matches the ground-truth bigram snapshot.
         restored.learn(listOf("alpha", "one"))
         restored.learn(listOf("beta", "two"))
-        for ((word, score) in restored.continuationsAfter("kind")) {
-            score shouldBe restored.continuationScore("kind", word)
-        }
+        val expectedAfterKind = restored.snapshotBigrams()
+            .filterKeys { it.startsWith("kind ") }
+            .entries
+            .associate { (pair, count) -> pair.removePrefix("kind ") to count.toDouble() / (2.0 + count.toDouble()) }
+        restored.continuationsAfter("kind") shouldBe expectedAfterKind
 
         restored.clear()
         restored.continuationsAfter("kind") shouldBe emptyMap()
