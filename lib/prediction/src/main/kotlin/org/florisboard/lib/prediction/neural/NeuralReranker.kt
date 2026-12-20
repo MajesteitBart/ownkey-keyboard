@@ -33,7 +33,8 @@ import kotlin.math.sqrt
  *
  * See `tools/lm/OKNR_FORMAT.md` for the exact binary layout and forward-pass mathematics. The tied embedding table
  * (`EMBQ`, ~10-11 MB for 55k words x 192 dims) is read directly from the mapped [ByteBuffer] without copying onto the
- * Java heap; only the compact quantized Transformer core (~0.6 MB) and vocabulary offsets live in heap memory.
+ * Java heap; the Transformer core (~0.6 MB INT8 on disk, ~2.4 MB pre-dequantized to FP32 `weightsT` for SIMD AXPY)
+ * and vocabulary offsets live in heap memory.
  *
  * Thread-safe: all model weights are immutable after [load], scratch vectors live in a [ThreadLocal], and the 4-slot
  * LRU KV cache is shared across threads under a short lock while Transformer forward passes execute lock-free.

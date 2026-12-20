@@ -73,7 +73,8 @@ Training and distillation sources (all benchmark sentences from `tools/kbbench/c
 - **OpenAssistant Conversations (`oasst1` / `oasst2`)**, Apache-2.0.
 - **UltraChat 200k** (HuggingFaceH4), MIT License.
 - **SODA (`allenai/soda`)**, CC BY 4.0.
-- **Dutch conversational & StackOverflow NL datasets** (public Hugging Face datasets) and **Qwen2.5-0.5B** (Apache-2.0)
-  used offline as a knowledge-distillation teacher during Stage 2 reranker training.
+- **Dutch conversational datasets**: `aacudad/86k_DUTCH_conversational` and
+  `BramVanroy/stackoverflow-chat-dutch` (Apache-2.0, Hugging Face), plus **Qwen2.5-0.5B** (Apache-2.0) used offline
+  as a knowledge-distillation teacher during Stage 2 reranker training.
 
 Keep this attribution when redistributing these files.

@@ -280,4 +280,37 @@ class NeuralRerankerTest : FunSpec({
         onFreshThread { derivedEngine.suggest(ctx, "mornign") }
         engineReranker.forwardSteps shouldBe stepsAfterNextWord
     }
+
+    test("shared KV cache stays exact under 8-thread overlapping-prefix contention") {
+        val raw = loadFixtureBytes()
+        val ref = loadReferenceJson()
+        val cases = ref.getValue("cases").jsonArray.map { it.jsonObject }
+        val longest = cases.maxBy { it.getValue("tokenIds").jsonArray.size }
+        val fullToks = longest.getValue("tokenIds").jsonArray.map { it.jsonPrimitive.int }.toIntArray()
+        require(fullToks.size >= 4)
+
+        val expectedByLen = (1..fullToks.size).associateWith { len ->
+            NeuralReranker.load(ByteBuffer.wrap(raw)).encodeContext(fullToks, len).copyOf()
+        }
+        val shared = NeuralReranker.load(ByteBuffer.wrap(raw))
+        val pool = Executors.newFixedThreadPool(8)
+        try {
+            val tasks = (0 until 8).map { worker ->
+                Callable {
+                    for (iter in 0 until 24) {
+                        val len = ((worker + iter) % fullToks.size) + 1
+                        val got = shared.encodeContext(fullToks, len).copyOf()
+                        val expected = expectedByLen.getValue(len)
+                        for (j in got.indices) {
+                            abs(got[j] - expected[j]).toDouble() shouldBeLessThan 1e-5
+                        }
+                    }
+                    true
+                }
+            }
+            pool.invokeAll(tasks).forEach { it.get() shouldBe true }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 })
