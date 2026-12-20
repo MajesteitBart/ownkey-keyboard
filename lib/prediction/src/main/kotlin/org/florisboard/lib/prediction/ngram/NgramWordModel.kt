@@ -49,6 +49,8 @@ class NgramWordModel(
 
     override fun isCapitalized(id: Int): Boolean = ngram.isCapitalized(id)
 
+    override fun isAllCaps(id: Int): Boolean = ngram.isAllCaps(id)
+
     override fun displayForm(id: Int): String = ngram.casedForm(id)
 
     override fun isValidWord(id: Int): Boolean = ngram.isValid(id)
@@ -61,6 +63,18 @@ class NgramWordModel(
 
     override fun topNext(prev1: Int, prev2: Int, limit: Int): List<ScoredWord> =
         ngram.topNext(prev1, prev2, limit).map { ScoredWord(it.wordId, it.logProb.toDouble()) }
+
+    override fun topNextInto(prev1: Int, prev2: Int, limit: Int, outIds: IntArray, outScores: DoubleArray): Int =
+        ngram.topNextInto(prev1, prev2, limit, outIds, outScores)
+
+    override fun topCompletionsInto(
+        prefix: String,
+        prev1: Int,
+        prev2: Int,
+        limit: Int,
+        outIds: IntArray,
+        outScores: DoubleArray,
+    ): Int = ngram.topCompletionsInto(prefix, prev1, prev2, limit, outIds, outScores)
 
     companion object {
         /**

@@ -160,6 +160,47 @@ class DecoderTest : FunSpec({
         val hits = (0 until out.fullCount).associate { lex.keyForm(out.fullPos[it]) to out.fullCost[it] }
         hits["of"]!! shouldBeLessThan hits["if"]!!
     }
+
+    test("sameLengthAtMaxEdit with maxDepthOverride preserves every 1-edit hit and every same-length 2-edit hit") {
+        val rnd = Random(99)
+        val alphabet = "abdeinorst"
+        fun randomWord(maxLen: Int) = String(CharArray(1 + rnd.nextInt(maxLen)) { alphabet[rnd.nextInt(alphabet.length)] })
+        val words = HashSet<String>()
+        while (words.size < 1200) words.add(randomWord(6))
+        val lex = Lexicon.build(UnigramListModel.fromCounts("xx", words.map { it to 1L + rnd.nextInt(500) }))
+        val maxC2 = config.shortMaxEdits2Cost.toFloat()
+        val refOut = DecodeResult()
+        val fastOut = DecodeResult()
+        repeat(200) {
+            val len = 2 + rnd.nextInt(2) // 2 or 3
+            val input = String(CharArray(len) { alphabet[rnd.nextInt(alphabet.length)] })
+            val touches = input.map { c -> spatial.centre(c).let { TouchPoint(it.x + rnd.nextDouble(-0.6, 0.6), it.y + rnd.nextDouble(-0.6, 0.6)) } }
+            val ch = Channel.build(input, spatial, touches)
+            decoder.decode(lex, ch, 2, refOut, includeSubtrees = true, maxCostAtMaxEdit = maxC2, maxSubtreeEdits = 1)
+            decoder.decode(
+                lex, ch, 2, fastOut, includeSubtrees = true, maxCostAtMaxEdit = maxC2, maxSubtreeEdits = 1,
+                maxDepthOverride = len + 1, sameLengthAtMaxEdit = true,
+            )
+            val refMap = HashMap<String, Float>()
+            for (i in 0 until refOut.fullCount) {
+                val w = lex.keyForm(refOut.fullPos[i])
+                if (refOut.fullEdits[i] >= 2 && w.length != len) continue
+                val prev = refMap[w]
+                if (prev == null || refOut.fullCost[i] < prev) refMap[w] = refOut.fullCost[i]
+            }
+            val fastMap = HashMap<String, Float>()
+            for (i in 0 until fastOut.fullCount) {
+                val w = lex.keyForm(fastOut.fullPos[i])
+                if (fastOut.fullEdits[i] >= 2 && w.length != len) continue
+                val prev = fastMap[w]
+                if (prev == null || fastOut.fullCost[i] < prev) fastMap[w] = fastOut.fullCost[i]
+            }
+            fastMap.keys shouldBe refMap.keys
+            for ((k, rv) in refMap) {
+                abs(fastMap.getValue(k) - rv) shouldBeLessThan 1e-3f
+            }
+        }
+    }
 })
 
 /**
@@ -171,22 +212,27 @@ private fun referenceCost(config: EngineConfig, word: String, input: String, ch:
     val m = word.length
     val n = input.length
     val first = config.firstLetterPenalty
+    val firstOmit = config.firstLetterOmissionPenalty
+    val firstIns = config.firstLetterInsertionPenalty
+    val touchThr = config.touchFirstLetterThreshold
+    val lit0 = ch.cost(0, input[0]).toDouble()
     val dp = Array(m + 1) { Array(n + 1) { DoubleArray(maxEdits + 1) { inf } } }
     dp[0][0][0] = 0.0
-    for (i in 1..minOf(n, maxEdits)) dp[0][i][i] = dp[0][i - 1][i - 1] + config.insertionCost + if (i == 1) first else 0.0
+    for (i in 1..minOf(n, maxEdits)) dp[0][i][i] = dp[0][i - 1][i - 1] + config.insertionCost + if (i == 1) firstIns else 0.0
     for (d in 1..m) {
         val c = word[d - 1]
         val pc = if (d >= 2) word[d - 2] else '\u0000'
-        val omit = (if (d >= 2 && c == pc) config.repeatOmissionCost else config.omissionCost) + if (d == 1) first else 0.0
+        val omit = (if (d >= 2 && c == pc) config.repeatOmissionCost else config.omissionCost) + if (d == 1) firstOmit else 0.0
         for (i in 0..n) for (k in 0..maxEdits) {
             var best = inf
             if (k >= 1) best = minOf(best, dp[d - 1][i][k - 1] + omit)
             if (i >= 1) {
                 val sub = ch.cost(i - 1, c).toDouble()
                 val se = if (input[i - 1] == c) 0 else 1
-                val sp = if (d == 1 && i == 1 && se == 1 && !ch.usesTouches) first else 0.0
+                val sp = if (d == 1 && i == 1 && se == 1 && (!ch.usesTouches || (touchThr > 0.0 && sub > lit0 + touchThr))) first else 0.0
                 if (k >= se) best = minOf(best, dp[d - 1][i - 1][k - se] + sub + sp)
-                val ins = minOf(config.insertionCost, config.repeatInsertionCost + sub) + if (i == 1) first else 0.0
+                val ins = (if (i >= 2 && input[i - 2] == c) minOf(config.insertionCost, config.repeatInsertionCost + sub) else config.insertionCost) +
+                    if (i == 1) firstIns else 0.0
                 if (k >= 1) best = minOf(best, dp[d][i - 1][k - 1] + ins)
             }
             if (d >= 2 && i >= 2 && c != pc) {

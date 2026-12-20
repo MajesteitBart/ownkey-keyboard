@@ -249,7 +249,8 @@ internal class NoisyChannelLatinScorer(
         // A listed form only counts as written in lowercase (or capitalized at the start of a sentence) and when its
         // language fits the words before it: "MN" is an abbreviation, and "the mn" is not Dutch.
         val typedAsWord = rawInput == input ||
-            (rawInput == input.replaceFirstChar { it.uppercaseChar() } && isSentenceStart(request.textBeforeSelection, rawInput))
+            (rawInput == input.replaceFirstChar { it.uppercaseChar() } &&
+                isSentenceStart(request.textBeforeSelection, rawInput, request.textStartsAtFieldStart))
         val listedForms = if (!typedAsWord) emptySet() else languages.mapNotNull { language ->
             ApostropheForms.lookup(language.language, input)
                 ?.takeIf { language.model.isKnown(it) && contextFavors(language, languages, sentenceTokens) }
@@ -312,7 +313,8 @@ internal class NoisyChannelLatinScorer(
         val literalScore = if (input in candidateWords) {
             null
         } else {
-            literalScore(rawInput, input, request.textBeforeSelection) + request.autocorrect.literalBias +
+            literalScore(rawInput, input, request.textBeforeSelection, request.textStartsAtFieldStart) +
+                request.autocorrect.literalBias +
                 learnedWordBonus(hooks.timesTyped(input))
         }
         fun normalizer(candidates: List<Scored>): Double =
@@ -410,6 +412,159 @@ internal class NoisyChannelLatinScorer(
                 isAutoCommit = (isAutoCommit && candidate === bestCorrection) || candidate === pronounCandidate,
             )
         }
+    }
+
+    /**
+     * Fast split-only scorer for [NgramLatinScorer]: skips SymSpell 1-edit, 2-edit, prefix completions, and
+     * full-word DP completely when no valid two-word split exists, and otherwise evaluates only missed-space splits
+     * against the literal reading (plus optional already-found single-word [competingWords] supplied lazily by the
+     * caller so a 1-edit typo such as "theat" -> "that" is not falsely split into "the at"). Uses the exact same
+     * split math, suggest-only compound rule, and auto-commit threshold as [score].
+     */
+    internal suspend fun scoreSplitsOnly(
+        request: LatinScoringRequest,
+        hooks: LatinScoringHooks,
+        competingWords: () -> List<String> = { emptyList() },
+    ): LatinScoredCandidate? {
+        if (!params.missedSpaceSplits) return null
+        val rawInput = request.rawInput.trim()
+        val input = LatinText.normalizeInputWord(rawInput, request.primaryLocale)
+        if (input.length !in MinSplitInputLength..MaxExpensiveLookupLength || !input.all { it.isLetter() }) return null
+        val languages = request.languages.filter { it.model.words.isNotEmpty() }
+        if (languages.isEmpty()) return null
+        if (!hasPotentialSplit(input, languages)) return null
+
+        val inputKnown = languages.any { it.model.isKnown(input) } ||
+            hooks.isUserDictionaryWord(input) ||
+            ChatShorthand.contains(input)
+        if (inputKnown) return null
+
+        val textBefore = request.textBeforeSelection.takeLast(SuggestionContextTailLength)
+        val tokens = LatinText.extractWordTokens(textBefore, request.primaryLocale)
+        val endsWithInput = tokens.lastOrNull() == input
+        val contextTokens = (if (endsWithInput) tokens.dropLast(1) else tokens)
+            .takeLast(LatinText.RecentContextTokenWindowSize)
+        val logWeights = languageLogWeights(languages, contextTokens)
+        val sentenceTokens = currentSentenceTokens(textBefore, input, request.primaryLocale)
+        val contextWord = sentenceTokens.lastOrNull()
+        val pairContexts = languages.associate { it.language to contextWord?.let { word -> it.model.bigrams.context(word) } }
+
+        val splits = missedSpaceSplits(input, languages, logWeights, pairContexts)
+        if (splits.isEmpty()) return null
+
+        val suggestOnlySplits = HashSet<String>()
+        for (split in splits) {
+            val parts = split.word.split(' ')
+            if (parts.none { part -> languages.any { it.model.isCommonWord(part) } }) suggestOnlySplits.add(split.word)
+        }
+
+        val scored = ArrayList<Scored>(splits.size + 4)
+        scored.addAll(splits)
+
+        // Score any already-discovered single-word competitors from the caller (without running SymSpell) so a
+        // 1-edit typo of a common word does not lose to a coincidental split.
+        val competitors = competingWords()
+        if (competitors.isNotEmpty()) {
+            val geometry = request.geometry ?: KeyGeometry.QwertyPhone
+            val taps = request.taps?.takeIf { it.size == rawInput.length && it.size == input.length }
+            val previousWord = if (endsWithInput) tokens.getOrNull(tokens.size - 2) else null
+            val typedAsWord = rawInput == input ||
+                (rawInput == input.replaceFirstChar { it.uppercaseChar() } &&
+                    isSentenceStart(request.textBeforeSelection, rawInput, request.textStartsAtFieldStart))
+            val listedForms = if (!typedAsWord) emptySet() else languages.mapNotNull { language ->
+                ApostropheForms.lookup(language.language, input)
+                    ?.takeIf { language.model.isKnown(it) && contextFavors(language, languages, sentenceTokens) }
+            }.toSet()
+            val personalPrev = if (previousWord != null &&
+                hooks !== LatinScoringHooks.None &&
+                hooks.hasPersonalContinuationsAfter(previousWord)
+            ) {
+                previousWord
+            } else {
+                null
+            }
+            val seen = HashSet<String>(competitors.size)
+            for (word in competitors) {
+                if (word == input || ' ' in word || !seen.add(word)) continue
+                var bestLanguageScore = Double.NEGATIVE_INFINITY
+                var bestLocale = request.primaryLocale
+                var bestFrequency = 0
+                var logPrior = Double.NEGATIVE_INFINITY
+                for (language in languages) {
+                    val frequency = language.model.words[word] ?: continue
+                    val unigram = frequency / language.model.totalFrequency
+                    val probability = withContext(language.model.bigrams, pairContexts[language.language], word, unigram)
+                    val languageScore = logWeights.getValue(language.language) + ln(probability)
+                    logPrior = logSumExp(logPrior, languageScore)
+                    if (languageScore > bestLanguageScore) {
+                        bestLanguageScore = languageScore
+                        bestLocale = language.locale
+                        bestFrequency = frequency
+                    }
+                }
+                if (bestFrequency == 0) continue
+                if (personalPrev != null) {
+                    val continuation = hooks.personalContinuationScore(personalPrev, word)
+                    if (continuation > 0.0) logPrior += ln(1.0 + params.personalContinuationWeight * continuation)
+                }
+                val channel = if (word in listedForms) params.listedApostropheFormCost else channelCost(input, word, geometry, taps)
+                val finishedScore = logPrior - channel
+                scored.add(Scored(word, bestLocale, finishedScore, finishedScore, bestFrequency))
+            }
+        }
+
+        val bestCandidate = scored.maxByOrNull { it.finishedScore } ?: return null
+        if (' ' !in bestCandidate.word) return null
+
+        val literalScore = literalScore(rawInput, input, request.textBeforeSelection, request.textStartsAtFieldStart) +
+            request.autocorrect.literalBias +
+            learnedWordBonus(hooks.timesTyped(input))
+        val logNormalizer = scored.fold(literalScore) { sum, candidate -> logSumExp(sum, candidate.finishedScore) }
+        val posterior = exp(bestCandidate.finishedScore - logNormalizer)
+
+        val settings = request.autocorrect
+        val isAutoCommit = settings.enabled &&
+            input.length >= settings.minInputLength &&
+            bestCandidate.word !in suggestOnlySplits &&
+            rawInput.none { it == '\'' || it == '’' || it == '-' } &&
+            !hooks.isBlockedByUserPreference(input) &&
+            posterior >= 1.0 - (1.0 - settings.threshold) * params.splitDoubtFactor
+
+        return LatinScoredCandidate(
+            word = bestCandidate.word,
+            text = pronounCase(rawInput, LatinText.applyInputCase(rawInput, bestCandidate.word, bestCandidate.locale), bestCandidate),
+            locale = bestCandidate.locale,
+            confidence = posterior.coerceIn(0.0, 1.0),
+            editDistance = 1,
+            isAutoCommit = isAutoCommit,
+        )
+    }
+
+    /** Fast existence check for any split of [input] into two known words (with bigram check for compounding languages). */
+    private fun hasPotentialSplit(input: String, languages: List<LatinScoringLanguage>): Boolean {
+        val len = input.length
+        for (i in 1 until len) {
+            if (i == 1) {
+                val c0 = input[0]
+                if (c0 != 'a' && c0 != 'i' && c0 != 'u') continue
+            }
+            if (len - i == 1) {
+                val cl = input[i]
+                if (cl != 'a' && cl != 'i' && cl != 'u') continue
+            }
+            val left = input.substring(0, i)
+            val right = input.substring(i)
+            for (language in languages) {
+                val model = language.model
+                if (model.words[left] == null || model.words[right] == null) continue
+                if (language.language in CompoundingLanguages) {
+                    val leftContext = model.bigrams.context(left)
+                    if (leftContext == null || model.bigrams.count(leftContext, right) <= 0.0) continue
+                }
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -586,22 +741,38 @@ internal class NoisyChannelLatinScorer(
         return params.learnedWordBonus * ln(1.0 + timesTyped)
     }
 
-    private fun literalScore(rawInput: String, input: String, textBeforeSelection: String): Double {
+    private fun literalScore(
+        rawInput: String,
+        input: String,
+        textBeforeSelection: String,
+        textStartsAtFieldStart: Boolean,
+    ): Double {
         var score = params.unknownWordLogProb
         if (input.length <= 3) score += params.shortInputLiteralBonus
         val letters = rawInput.filter { it.isLetter() }
         if (letters.length >= 2 && letters.all { it.isUpperCase() }) {
             score += params.allCapsLiteralBonus
-        } else if (rawInput.firstOrNull()?.isUpperCase() == true && !isSentenceStart(textBeforeSelection, rawInput)) {
+        } else if (rawInput.firstOrNull()?.isUpperCase() == true &&
+            !isSentenceStart(textBeforeSelection, rawInput, textStartsAtFieldStart)
+        ) {
             score += params.capitalizedLiteralBonus
         }
         return score
     }
 
-    private fun isSentenceStart(textBeforeSelection: String, rawInput: String): Boolean {
-        val before = textBeforeSelection.removeSuffix(rawInput).trimEnd()
-        if (before.isEmpty()) return true
-        return before.last() in ".!?\n"
+    private fun isSentenceStart(
+        textBeforeSelection: String,
+        rawInput: String,
+        textStartsAtFieldStart: Boolean,
+    ): Boolean {
+        val before = textBeforeSelection.removeSuffix(rawInput)
+            .trimEnd { it.isWhitespace() && it !in "\n\r\u2028\u2029" }
+        if (before.isEmpty()) return textStartsAtFieldStart
+        return when (before.last()) {
+            '!', '?', '\n', '\r', '\u2028', '\u2029' -> true
+            '.' -> before.length < 2 || before[before.length - 2] != '.'
+            else -> false
+        }
     }
 
     private fun languageLogWeights(languages: List<LatinScoringLanguage>, contextTokens: List<String>): Map<String, Double> {

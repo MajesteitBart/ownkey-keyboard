@@ -70,6 +70,10 @@ class SpatialModel private constructor(
     /** Cost of the far-substitution floor, `-ln(floor)`. */
     val floorCost: Float = (-ln(floor)).toFloat()
 
+    private val invTwoSigmaTouchSq = -1.0 / (2.0 * sigmaTouch * sigmaTouch)
+    private val touchProbScale = 1.0 - KEYS * floor
+    private val touchScratch = ThreadLocal.withInitial { DoubleArray(KEYS) }
+
     /** Centre of letter [c] in key-pitch units. */
     fun centre(c: Char): TouchPoint {
         val k = keyIndex(c)
@@ -90,19 +94,28 @@ class SpatialModel private constructor(
 
     /** Writes `-ln P(key k | touch)` for all 26 keys into `out[offset + k]`. */
     fun touchCosts(touch: TouchPoint, out: FloatArray, offset: Int = 0) {
-        val ll = DoubleArray(KEYS)
+        val ll = touchScratch.get()
+        val tx = touch.x
+        val ty = touch.y
+        val inv = invTwoSigmaTouchSq
         var max = Double.NEGATIVE_INFINITY
         for (k in 0 until KEYS) {
-            val dx = touch.x - cx[k]
-            val dy = touch.y - cy[k]
-            ll[k] = -(dx * dx + dy * dy) / (2 * sigmaTouch * sigmaTouch)
-            if (ll[k] > max) max = ll[k]
+            val dx = tx - cx[k]
+            val dy = ty - cy[k]
+            val v = (dx * dx + dy * dy) * inv
+            ll[k] = v
+            if (v > max) max = v
         }
         var sum = 0.0
-        for (k in 0 until KEYS) sum += exp(ll[k] - max)
         for (k in 0 until KEYS) {
-            val p = (1 - KEYS * floor) * exp(ll[k] - max) / sum + floor
-            out[offset + k] = (-ln(p)).toFloat()
+            val w = exp(ll[k] - max)
+            ll[k] = w
+            sum += w
+        }
+        val norm = touchProbScale / sum
+        val fl = floor
+        for (k in 0 until KEYS) {
+            out[offset + k] = (-ln(norm * ll[k] + fl)).toFloat()
         }
     }
 

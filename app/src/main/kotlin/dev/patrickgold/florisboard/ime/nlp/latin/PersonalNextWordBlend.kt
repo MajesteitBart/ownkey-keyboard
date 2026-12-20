@@ -28,15 +28,16 @@ import org.florisboard.lib.prediction.TextFolding
  * Mixture per word: `P(w) = (1 - beta) * P_engine(w) + beta * s(w) / S`, where `s(w)` is the personal score of `w`
  * after the same one or two words (counts, trigram continuations weighted 3x by the store), `S` the sum of all
  * personal scores for this context, and `beta = min(MaxPersonalWeight, S / (S + EvidencePrior))`: one observation
- * gives the personal list a quarter of the mass, three give half, and it never exceeds [MaxPersonalWeight] so the
- * model keeps a share. `P_engine` is the engine posterior over its next-word candidates. The order of equally
+ * gives the personal list a seventh of the mass (reaching the visible strip without hijacking slot #1 from a
+ * confident engine prediction), two give a quarter, and it never exceeds [MaxPersonalWeight] so the model keeps at
+ * least half the share. `P_engine` is the engine posterior over its next-word candidates. The order of equally
  * probable words follows the engine. Pure; no Android APIs.
  *
  * Callers must not call this in private (incognito) sessions: there the personal store is not read at all.
  */
 internal object PersonalNextWordBlend {
-    const val EvidencePrior = 3.0
-    const val MaxPersonalWeight = 0.6
+    const val EvidencePrior = 6.0
+    const val MaxPersonalWeight = 0.5
 
     /** A blended prediction; [candidate] is null for a word only the personal store predicts. */
     data class Prediction(val word: String, val displayForm: String, val prob: Double, val candidate: Candidate?)

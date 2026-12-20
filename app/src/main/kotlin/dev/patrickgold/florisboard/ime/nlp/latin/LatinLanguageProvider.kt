@@ -80,6 +80,7 @@ import org.florisboard.lib.kotlin.guardedByLock
 import org.florisboard.lib.prediction.PersonalOverlay
 import org.florisboard.lib.prediction.PredictionContext
 import org.florisboard.lib.prediction.WordLanguageModel
+import org.florisboard.lib.prediction.neural.NeuralReranker
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
@@ -110,6 +111,18 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             "en" to listOf("ime/dict/latin/en.txt", "ime/dict/frequencywords/en_50k.txt"),
             "nl" to listOf("ime/dict/latin/nl.txt", "ime/dict/frequencywords/nl_50k.txt"),
         )
+
+        /**
+         * True when the cursor sits at the start of an empty (or blank) non-email field, where the n-gram engine
+         * should offer sentence-start (`<s>`) next-word predictions.
+         */
+        internal fun shouldPredictEmptyFieldNextWord(content: EditorContent, isEmailField: Boolean): Boolean {
+            return !isEmailField &&
+                content.textBeforeSelection.isBlank() &&
+                content.offset == 0 &&
+                content.localSelection.isValid &&
+                content.localSelection.isCursorMode
+        }
     }
 
     private data class SuggestCacheKey(
@@ -186,7 +199,11 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     private val subtypeManager by context.subtypeManager()
     // The n-gram models are memory-mapped from the APK and sorted into lexicons in the background, one at a time.
     private val engineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-    private val ngramEngines = LatinPredictionEngines(engineScope) { language -> loadNgramModel(language) }
+    private val ngramEngines = LatinPredictionEngines(
+        scope = engineScope,
+        loadModel = { language -> loadNgramModel(language) },
+        loadReranker = { loadNeuralReranker() },
+    )
     private val ngramScorer = NgramLatinScorer(
         engineFor = { languages -> ngramEngines.engineIfReady(languages) },
         fallback = noisyChannelScorer,
@@ -273,9 +290,11 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             return SpellingResult.validWord()
         }
 
+        refreshUserDictionarySnapshotIfStale()
         val languageContexts = getLanguageContextsForSubtype(subtype)
+        val localeTags = subtype.locales().map { it.localeTag() }
         if (languageContexts.any { context -> context.model.isKnown(normalizedWord) } ||
-            isUserDictionaryWord(subtype, normalizedWord) ||
+            isUserDictionaryWordInSnapshot(userDictionarySnapshot, localeTags, normalizedWord) ||
             ChatShorthand.contains(normalizedWord) ||
             normalizedWord in speechDictionaryWords()
         ) {
@@ -381,6 +400,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 subtype = subtype,
                 scorer = autocorrectPolicySnapshot.scorer,
                 isPrivateSession = isPrivateSession,
+                isEmailField = isEmailField,
                 blockedWords = blockedWords(allowPossiblyOffensive),
             )
         } else {
@@ -502,9 +522,10 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         }
         if (trailingToken.any { it.isDigit() }) return
 
-        val locale = subtype.primaryLocale.base
-        val tokens = extractWordTokens(textBefore.takeLast(SuggestionContextTailLength), locale).takeLast(4)
-        if (tokens.size < 2) return
+        val tail = textBefore.takeLast(SuggestionContextTailLength)
+        val tailStartsAtFieldStart = content.offset == 0 && textBefore.length <= SuggestionContextTailLength
+        val tokens = PredictionContextMapper.learningTokens(tail, tailStartsAtFieldStart).takeLast(4)
+        if (tokens.isEmpty()) return
         val language = normalizeLanguageCode(subtype.primaryLocale.language)
         // A word only counts as kept when autocorrect had the chance to change it: with autocorrect off, or in a field
         // where it never runs, typos would otherwise be learned as words.
@@ -515,6 +536,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 flagTextNoSuggestions = info.inputAttributes.flagTextNoSuggestions,
                 isRichInputEditor = info.isRichInputEditor,
             )
+        if (tokens.size < 2 && !autocorrectCouldRun) return
         personalNgramStore.learn(language, tokens, countWord = autocorrectCouldRun)
         suggestionCache.withLock { it.clear() }
     }
@@ -529,13 +551,17 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         // Promoting a word writes it to the user dictionary: that is learning, so not in private sessions or with
         // personalized learning off (the same rule as the word-pair learning in NlpManager.notifyTextBoundary).
         if (keyboardManager.activeState.isIncognitoMode || !prefs.suggestion.personalizedLearningEnabled.get()) return
-        val resolvedLocale = resolveBestLocaleForWord(
-            subtype = subtype,
-            candidateWord = candidate.text.toString(),
-        )
+        val candidateText = candidate.text.toString()
+        val normalizedWord = normalizeDictionaryWord(candidateText)
+        if (normalizedWord.isBlank()) return
+        val languageContexts = getLanguageContextsForSubtype(subtype)
+        // Only learn genuinely novel words; never bloat Room SQLite or flush caches for static-dictionary words.
+        if (isKnownInStaticDictionary(languageContexts, normalizedWord)) return
+
+        val resolvedLocale = subtype.primaryLocale
         val promotion = rapidVocabularyLearner.onSuggestionAccepted(
             language = resolvedLocale.language,
-            candidateWord = candidate.text.toString(),
+            candidateWord = candidateText,
             confidence = candidate.confidence,
         ) ?: return
 
@@ -773,22 +799,24 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         subtype: Subtype,
         scorer: LatinScorerChoice,
         isPrivateSession: Boolean,
+        isEmailField: Boolean,
         blockedWords: Set<String>,
     ): List<SuggestionCandidate> {
         val textBeforeSelection = content.textBeforeSelection
-        if (textBeforeSelection.isBlank() || !isNextWordBoundary(textBeforeSelection)) {
+        val isEmptyFieldStart = shouldPredictEmptyFieldNextWord(content, isEmailField)
+        if (!isEmptyFieldStart && (textBeforeSelection.isBlank() || !isNextWordBoundary(textBeforeSelection))) {
             return emptyList()
         }
 
-        val tokens = extractWordTokens(textBeforeSelection, locale)
-        if (tokens.isEmpty()) return emptyList()
-
-        val previousWord = tokens.last()
-        val previousPreviousWord = tokens.getOrNull(tokens.lastIndex - 1)
-        val contextTokens = extractRecentContextTokens(textBeforeSelection)
         val nonEmptyLanguageContexts = languageContexts.filter { context -> context.model.words.isNotEmpty() }
         if (nonEmptyLanguageContexts.isEmpty()) return emptyList()
         val primaryLanguage = normalizeLanguageCode(subtype.primaryLocale.language)
+        val textStartsAtFieldStart = content.offset == 0
+        val (sentencePrev2, sentencePrev1) = if (isEmptyFieldStart) {
+            null to null
+        } else {
+            PredictionContextMapper.personalNextWordPair(textBeforeSelection, textStartsAtFieldStart)
+        }
 
         if (scorer == LatinScorerChoice.NGRAM) {
             // The trigram models, mixed with the user's own word sequences (PersonalNextWordBlend); the frequency-list
@@ -796,16 +824,16 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             val engineSlots = ngramScorer.predictNextWords(
                 languages = nonEmptyLanguageContexts.map { it.toScoringLanguage() },
                 textBeforeSelection = textBeforeSelection,
-                textStartsAtFieldStart = content.offset == 0,
+                textStartsAtFieldStart = textStartsAtFieldStart,
                 maxCount = maxCandidateCount,
                 blockedWords = blockedWords,
             )
             if (engineSlots != null) {
-                val personal = if (isPrivateSession) {
+                val personal = if (isPrivateSession || sentencePrev1 == null) {
                     emptyList()
                 } else {
-                    personalNgramStore.predictNext(primaryLanguage, previousPreviousWord, previousWord, maxCandidateCount)
-                        .filter { it.word != previousWord }
+                    personalNgramStore.predictNext(primaryLanguage, sentencePrev2, sentencePrev1, maxCandidateCount)
+                        .filter { it.word != sentencePrev1 }
                 }
                 val predictions = PersonalNextWordBlend.blend(engineSlots, personal, maxCandidateCount) { word ->
                     ngramDisplayFormOf(word, nonEmptyLanguageContexts.map { it.language })
@@ -821,6 +849,14 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             }
         }
 
+        if (isEmptyFieldStart) return emptyList()
+        val tokens = extractWordTokens(textBeforeSelection, locale)
+        if (tokens.isEmpty()) return emptyList()
+
+        val previousWord = sentencePrev1
+        val previousPreviousWord = sentencePrev2
+        val contextTokens = extractRecentContextTokens(textBeforeSelection)
+
         val languageConfidenceWeights = computeLanguageConfidenceWeights(
             languageContexts = nonEmptyLanguageContexts,
             contextTokens = contextTokens,
@@ -830,33 +866,35 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         val scores = mutableMapOf<String, Double>()
         val frequencies = mutableMapOf<String, Int>()
 
-        for (context in nonEmptyLanguageContexts) {
-            val languageWeight = languageConfidenceWeights[context.language] ?: 0.0
-            val languageMultiplier = (0.50 + languageWeight).coerceIn(0.50, 1.50)
-            val model = context.model
+        if (previousWord != null) {
+            for (context in nonEmptyLanguageContexts) {
+                val languageWeight = languageConfidenceWeights[context.language] ?: 0.0
+                val languageMultiplier = (0.50 + languageWeight).coerceIn(0.50, 1.50)
+                val model = context.model
 
-            for (index in 0 until tokens.lastIndex) {
-                val current = tokens[index]
-                val next = tokens[index + 1]
+                for (index in 0 until tokens.lastIndex) {
+                    val current = tokens[index]
+                    val next = tokens[index + 1]
 
-                if (next == previousWord) continue
-                if (current != previousWord) continue
-                if (!model.words.containsKey(next)) continue
+                    if (next == previousWord) continue
+                    if (current != previousWord) continue
+                    if (!model.words.containsKey(next)) continue
 
-                var score = 3.0
-                if (previousPreviousWord != null && index > 0 && tokens[index - 1] == previousPreviousWord) {
-                    score += 6.0
+                    var score = 3.0
+                    if (previousPreviousWord != null && index > 0 && tokens[index - 1] == previousPreviousWord) {
+                        score += 6.0
+                    }
+
+                    scores[next] = scores.getOrDefault(next, 0.0) + score * languageMultiplier
+                    frequencies[next] = maxOf(frequencies.getOrDefault(next, 0), model.words[next] ?: 1)
                 }
-
-                scores[next] = scores.getOrDefault(next, 0.0) + score * languageMultiplier
-                frequencies[next] = maxOf(frequencies.getOrDefault(next, 0), model.words[next] ?: 1)
             }
         }
 
         // Blend in the persistent personal n-gram model, which remembers the user's own word sequences
         // across sessions and apps (unlike the in-field mining above, which only sees the current text). Personal data
-        // is not read in private sessions.
-        val personalPredictions = if (isPrivateSession) {
+        // is not read in private sessions or right after a sentence boundary.
+        val personalPredictions = if (isPrivateSession || previousWord == null) {
             emptyList()
         } else {
             personalNgramStore.predictNext(
@@ -866,7 +904,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 limit = maxCandidateCount,
             )
         }
-        if (personalPredictions.isNotEmpty()) {
+        if (personalPredictions.isNotEmpty() && previousWord != null) {
             val maxPersonalScore = personalPredictions.first().score.coerceAtLeast(1)
             for (prediction in personalPredictions) {
                 if (prediction.word == previousWord) continue
@@ -901,7 +939,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             return suggestFallbackNextWordCandidates(
                 languageContexts = nonEmptyLanguageContexts,
                 languageConfidenceWeights = languageConfidenceWeights,
-                previousWord = previousWord,
+                previousWord = previousWord.orEmpty(),
                 maxCandidateCount = maxCandidateCount,
             )
         }
@@ -1098,13 +1136,27 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     }
 
     private fun scoringHooks(subtype: Subtype, language: String, isPrivateSession: Boolean = false): LatinScoringHooks {
+        val userWords = userDictionarySnapshot
+        val localeTags = subtype.locales().map { it.localeTag() }
+        val speechWords = speechDictionaryWords()
+        val blockedLanguages = subtype.locales().mapTo(linkedSetOf()) { normalizeLanguageCode(it.language) }
         return object : LatinScoringHooks {
             override fun isUserDictionaryWord(normalizedWord: String): Boolean {
-                return isUserDictionaryWord(subtype, normalizedWord) || normalizedWord in speechDictionaryWords()
+                return isUserDictionaryWordInSnapshot(userWords, localeTags, normalizedWord) ||
+                    normalizedWord in speechWords
             }
 
             override fun isBlockedByUserPreference(normalizedWord: String): Boolean {
-                return isAutoCorrectBlockedByUserPreference(subtype, normalizedWord)
+                return NeverCorrectWordsHelper.isBlocked(
+                    prefs = prefs,
+                    normalizedWord = normalizedWord,
+                    languages = blockedLanguages,
+                )
+            }
+
+            override suspend fun hasPersonalContinuationsAfter(previousWord: String): Boolean {
+                if (isPrivateSession) return false
+                return personalNgramStore.hasContinuationsAfter(language, previousWord)
             }
 
             override suspend fun personalContinuationScore(previousWord: String, candidateWord: String): Double {
@@ -1128,15 +1180,23 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         val userWords = userDictionarySnapshot
         val localeTags = subtype.locales().map { it.localeTag() }
         val speechWords = speechDictionaryWords()
+        val blockedLanguages = subtype.locales().mapTo(linkedSetOf()) { normalizeLanguageCode(it.language) }
         return object : LatinScoringHooks {
             override fun isUserDictionaryWord(normalizedWord: String): Boolean {
-                val entryLocales = userWords[normalizedWord]
-                val isUserWord = entryLocales != null && (AnyLocale in entryLocales || localeTags.any { it in entryLocales })
-                return isUserWord || normalizedWord in speechWords
+                return isUserDictionaryWordInSnapshot(userWords, localeTags, normalizedWord) ||
+                    normalizedWord in speechWords
             }
 
             override fun isBlockedByUserPreference(normalizedWord: String): Boolean {
-                return isAutoCorrectBlockedByUserPreference(subtype, normalizedWord)
+                return NeverCorrectWordsHelper.isBlocked(
+                    prefs = prefs,
+                    normalizedWord = normalizedWord,
+                    languages = blockedLanguages,
+                )
+            }
+
+            override suspend fun hasPersonalContinuationsAfter(previousWord: String): Boolean {
+                return personalNgramStore.hasContinuationsAfterIfLoaded(language, previousWord)
             }
 
             override suspend fun personalContinuationScore(previousWord: String, candidateWord: String): Double {
@@ -1150,6 +1210,25 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             override fun timesTyped(normalizedWord: String): Int {
                 return personalNgramStore.timesTypedIfLoaded(language, normalizedWord)
             }
+        }
+    }
+
+    private fun isUserDictionaryWordInSnapshot(
+        userWords: Map<String, Set<String>>,
+        localeTags: List<String>,
+        normalizedWord: String,
+    ): Boolean {
+        val entryLocales = userWords[normalizedWord] ?: return false
+        return AnyLocale in entryLocales || localeTags.any { it in entryLocales }
+    }
+
+    private fun isKnownInStaticDictionary(
+        languageContexts: List<SubtypeLanguageContext>,
+        normalizedWord: String,
+    ): Boolean {
+        return languageContexts.any { context ->
+            context.model.isKnown(normalizedWord) ||
+                (ngramEngines.modelIfReady(context.language)?.wordId(normalizedWord) ?: -1) >= 0
         }
     }
 
@@ -1261,6 +1340,30 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         } catch (e: Throwable) {
             flogError { "Failed loading n-gram model for '$language' from '$path': $e" }
             throw e
+        }
+    }
+
+    /** Maps the optional bilingual neural reranker in place from the uncompressed APK asset; returns null if absent. */
+    private fun loadNeuralReranker(): NeuralReranker? {
+        val path = LatinDictionaryAssets.NeuralRerankerPath
+        val start = SystemClock.uptimeMillis()
+        return try {
+            LatinPredictionEngines.loadNeuralReranker(
+                map = { LatinPredictionEngines.mapAsset(appContext.assets, path) },
+                open = { appContext.assets.open(path) },
+                onMapFailed = { e -> flogWarning { "Cannot map neural reranker '$path' ($e); trying heap stream" } },
+            ).also { nn ->
+                flogInfo {
+                    "Loaded neural reranker (V=${nn.vocabSize}, D=${nn.dModel}, L=${nn.nLayers}, " +
+                        "${nn.totalBytes / 1024} KiB, heap ${nn.heapBytes / 1024} KiB) in " +
+                        "${SystemClock.uptimeMillis() - start} ms"
+                }
+            }
+        } catch (_: java.io.FileNotFoundException) {
+            null
+        } catch (e: Throwable) {
+            flogWarning { "Optional neural reranker '$path' unavailable: $e" }
+            null
         }
     }
 
@@ -1465,17 +1568,6 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         )
     }
 
-    private fun isUserDictionaryWord(subtype: Subtype, normalizedWord: String): Boolean {
-        return try {
-            val dictionaryManager = DictionaryManager.default()
-            subtype.locales().any { locale ->
-                dictionaryManager.spell(normalizedWord, locale)
-            }
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
     private fun userDictionarySuggestions(
         subtype: Subtype,
         normalizedWord: String,
@@ -1553,20 +1645,6 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         return subtype.locales().firstOrNull { locale ->
             normalizeLanguageCode(locale.language) == normalizedLanguage
         }
-    }
-
-    private fun isAutoCorrectBlockedByUserPreference(
-        subtype: Subtype,
-        normalizedInput: String,
-    ): Boolean {
-        val languages = subtype.locales().mapTo(linkedSetOf()) { locale ->
-            normalizeLanguageCode(locale.language)
-        }
-        return NeverCorrectWordsHelper.isBlocked(
-            prefs = prefs,
-            normalizedWord = normalizedInput,
-            languages = languages,
-        )
     }
 
     private fun applyInputCase(rawInput: String, suggestion: String, locale: Locale): String =

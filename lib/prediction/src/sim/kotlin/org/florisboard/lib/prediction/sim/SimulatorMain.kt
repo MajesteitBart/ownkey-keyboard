@@ -29,6 +29,7 @@ import org.florisboard.lib.prediction.SpatialModel
 import org.florisboard.lib.prediction.TextFolding
 import org.florisboard.lib.prediction.WordBlocklist
 import org.florisboard.lib.prediction.WordLanguageModel
+import org.florisboard.lib.prediction.neural.NeuralReranker
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Callable
@@ -43,6 +44,7 @@ private const val USAGE = """kbbench offline simulator (see tools/kbbench/sim/RE
                        tools/kbbench/sim/taps/taps_dev_ownkey_s*.json); noisy metrics are pooled over all plans
   --calib PATH         keyboard calibration (default tools/kbbench/calib/ownkey.json; 'qwerty' = ideal grid)
   --model LANG=PATH    language model, repeatable, primary first (default nl and en 50k frequency lists)
+  --reranker PATH      optional OKNR v1 neural reranker (.bin)
   --primary LANG       move this model to index 0
   --loader EXT=CLASS   register a ModelLoader class for files with extension EXT
   --set KEY=VALUE      EngineConfig override, repeatable
@@ -97,6 +99,7 @@ object SimulatorCli {
         val taps = ArrayList<String>()
         var calib = "tools/kbbench/calib/ownkey.json"
         val models = ArrayList<Pair<String, String>>()
+        var reranker: String? = null
         var primary: String? = null
         val sets = LinkedHashMap<String, String>()
         var touches = "off"
@@ -134,6 +137,7 @@ object SimulatorCli {
                 "--taps" -> o.taps.addAll(value().split(',').map { it.trim() }.filter { it.isNotEmpty() })
                 "--calib" -> o.calib = value()
                 "--model" -> o.models.add(kv(value()))
+                "--reranker" -> o.reranker = value()
                 "--primary" -> o.primary = value()
                 "--loader" -> kv(value()).let { (ext, cls) -> ModelLoaders.registerClass(ext, cls) }
                 "--set" -> kv(value()).let { (k, v) -> o.sets[k] = v }
@@ -243,9 +247,16 @@ object SimulatorCli {
             models.add(m)
             modelInfo.add(linkedMapOf("lang" to lang, "path" to path, "vocabulary" to m.vocabularySize, "load_ms" to (t1 - t0) / 1e6))
         }
+        val reranker = o.reranker?.let { path ->
+            val rt0 = System.nanoTime()
+            val r = NeuralReranker.load(File(path))
+            val rt1 = System.nanoTime()
+            println("loaded reranker $path (V=${r.vocabSize}, D=${r.dModel}, L=${r.nLayers}, heap=${r.heapBytes / 1024} KiB) in ${fmt((rt1 - rt0) / 1e6)} ms")
+            r
+        }
         val t0 = System.nanoTime()
         val baseConfig = EngineConfig().with(o.sets)
-        val base = PredictionEngine(models, spatial, baseConfig)
+        val base = PredictionEngine(models, spatial, baseConfig, reranker = reranker)
         val lexMs = (System.nanoTime() - t0) / 1e6
         base.lexicons.forEachIndexed { i, lex -> modelInfo[i]["lexicon_keys"] = lex.size }
         println("loaded ${models.joinToString { "${it.language}(${it.vocabularySize})" }}; lexicons built in ${fmt(lexMs)} ms; " +
@@ -359,10 +370,14 @@ object SimulatorCli {
         val langs = sentences.map { it.lang }.distinct()
         if (mode != "noisy") {
             val lat = if (measureLatency) LatencyRecorder() else null
-            val rows = sentences.map { sim.runClean(it, lat, keepEvents = details) }
+            val nwLat = if (measureLatency) LatencyRecorder() else null
+            val compLat = if (measureLatency) LatencyRecorder() else null
+            val rows = sentences.map { sim.runClean(it, lat, keepEvents = details, nextWordLatency = nwLat, completionLatency = compLat) }
             val m = linkedMapOf<String, Any?>("overall" to Simulator.summarizeClean(rows))
             for (l in langs) m[l] = Simulator.summarizeClean(rows.filter { it.lang == l })
             if (lat != null) m["latency_ms"] = lat.summary()
+            if (nwLat != null) m["next_word_latency_ms"] = nwLat.summary()
+            if (compLat != null) m["completion_latency_ms"] = compLat.summary()
             if (details) {
                 m["sentences"] = rows.map {
                     linkedMapOf("id" to it.id, "taps" to it.taps, "needed" to it.needed, "picks" to it.picksByTyped.toList(), "events" to it.events)
@@ -611,8 +626,9 @@ object SimulatorCli {
             val n = noisy?.get(part) as? Map<*, *>
             if (c == null && n == null) continue
             println(String.format(
-                Locale.ROOT, "  %-8s KSR %s  next-word %s  desyncs %s | WER %s (literal %s)  false-corr %s  typo-fix %s",
-                part, pct(c?.get("ksr")), pct(c?.get("next_word_hit_rate")), c?.get("desyncs") ?: "-",
+                Locale.ROOT, "  %-8s KSR %s  nw-top3 %s (top1 %s, mrr %.3f)  desyncs %s | WER %s (literal %s)  false-corr %s  typo-fix %s",
+                part, pct(c?.get("ksr")), pct(c?.get("next_word_hit_rate")), pct(c?.get("next_word_top1_rate")),
+                (c?.get("next_word_mrr") as? Double) ?: 0.0, c?.get("desyncs") ?: "-",
                 pct(n?.get("wer")), pct(n?.get("literal_wer")), pct(n?.get("false_correction_rate")), pct(n?.get("typo_fix_rate")),
             ))
         }
@@ -635,9 +651,15 @@ object SimulatorCli {
                 "(n=${lc["keep_unknown_n"]}), switch ${pct(lc["switch_rate"])} (n=${lc["switch_n"]}), with a next word " +
                 "${pct(lc["revision_keep_rate"])} (n=${lc["revision_keep_n"]}, false revisions ${lc["revision_false_n"]})")
         }
-        for ((name, part, key) in listOf(Triple("clean", clean, "latency_ms"), Triple("noisy", noisy, "latency_ms"), Triple("revise", noisy, "revise_latency_ms"))) {
+        for ((name, part, key) in listOf(
+            Triple("clean", clean, "latency_ms"),
+            Triple("next-word", clean, "next_word_latency_ms"),
+            Triple("completion", clean, "completion_latency_ms"),
+            Triple("noisy", noisy, "latency_ms"),
+            Triple("revise", noisy, "revise_latency_ms"),
+        )) {
             val lat = part?.get(key) as? Map<*, *> ?: continue
-            println("  latency $name: p50 ${fmt(lat["p50"])} ms  p95 ${fmt(lat["p95"])} ms  p99 ${fmt(lat["p99"])} ms  max ${fmt(lat["max"])} ms  (n=${(lat["n"] as Double).toInt()})")
+            println("  latency $name: mean ${fmt(lat["mean"])} ms  p50 ${fmt(lat["p50"])} ms  p95 ${fmt(lat["p95"])} ms  p99 ${fmt(lat["p99"])} ms  max ${fmt(lat["max"])} ms  (n=${(lat["n"] as Double).toInt()})")
         }
     }
 

@@ -88,5 +88,12 @@ class KeyboardGeometrySourceTest : FunSpec({
         for ((a, b) in listOf('f' to 'v', 'q' to 'a', 'k' to 'm')) {
             geometry.distance(a, b)!! shouldBe (KeyGeometry.QwertyPhone.distance(a, b)!! plusOrMinus 1e-9)
         }
+        // Repeated current() calls reuse the cached KeyGeometry instance without recomputing.
+        (KeyboardGeometrySource.current() === geometry) shouldBe true
+        // Explicit invalidation or bounds change recomputes geometry cleanly.
+        KeyboardGeometrySource.invalidate()
+        val rebuilt = KeyboardGeometrySource.current().shouldNotBeNull()
+        (rebuilt !== geometry) shouldBe true
+        rebuilt.size shouldBe 26
     }
 })

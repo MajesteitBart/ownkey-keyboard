@@ -16,6 +16,7 @@
 
 package org.florisboard.lib.prediction
 
+import org.florisboard.lib.prediction.neural.NeuralReranker
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
@@ -157,8 +158,18 @@ class SuggestResult internal constructor(
     fun displaySlots(limit: Int = 8): List<Candidate> {
         if (limit <= 0) return emptyList()
         val ac = autocorrect
-        val savingsWeight = config.displaySavingsWeight
-        fun order(c: Candidate) = c.logPosterior + savingsWeight * ln(1.0 + maxOf(0, c.keyForm.length - keyForm.length))
+        val savingsWeight = if (keyForm.isNotEmpty()) {
+            if (config.completionDisplaySavingsWeight != 0.0) config.completionDisplaySavingsWeight else config.displaySavingsWeight
+        } else {
+            config.displaySavingsWeight
+        }
+        val editPen = if (keyForm.isNotEmpty() && ac == null) config.editDisplayPenalty else 0.0
+        fun order(c: Candidate): Double {
+            var s = c.logPosterior
+            if (savingsWeight != 0.0) s += savingsWeight * ln(1.0 + maxOf(0, c.keyForm.length - keyForm.length))
+            if (editPen != 0.0 && c.edits > 0) s -= editPen * c.edits
+            return s
+        }
 
         val rest = ArrayList<Candidate>()
         val restKeyForms = HashSet<String>()
@@ -167,7 +178,7 @@ class SuggestResult internal constructor(
             if (c.keyForm == keyForm && keyForm.isNotEmpty()) continue
             if (restKeyForms.add(c.keyForm)) rest.add(c)
         }
-        if (savingsWeight != 0.0) rest.sortByDescending { order(it) }
+        if (savingsWeight != 0.0 || editPen != 0.0) rest.sortByDescending { order(it) }
         val main = ArrayList<Candidate>(rest.size + 1)
         main.addAll(rest)
         if (ac != null) {
@@ -250,8 +261,29 @@ class PredictionEngine private constructor(
 ) {
     private class Lang(val model: WordLanguageModel, val lexicon: Lexicon)
 
-    /** Models and lexicons shared between engines that differ only in configuration. */
-    private class Languages(val list: List<Lang>)
+    /** Models, lexicons, and optional neural reranker shared between engines that differ only in configuration. */
+    private class Languages(
+        val list: List<Lang>,
+        val reranker: NeuralReranker? = null,
+    ) {
+        /**
+         * Lazy cross-language id lookup cache for 2-language engines (`crossIds[from][id]` -> id in `1 - from`,
+         * `-2` = uncached, `-1` = absent). Shared across `withConfig`/`withGeometry`/`withPersonalOverlay` copies.
+         */
+        val crossIds: Array<IntArray>? = if (list.size == 2) {
+            arrayOf(
+                IntArray(list[0].model.vocabularySize) { UNCOMPUTED_ID },
+                IntArray(list[1].model.vocabularySize) { UNCOMPUTED_ID },
+            )
+        } else {
+            null
+        }
+
+        /** Pre-bound O(1) mapping `modelWordId -> neuralTokenId` (`ShortArray`, unsigned 16-bit, 0 = `<unk>`). */
+        val neuralMaps: Array<ShortArray>? = reranker?.let { r ->
+            Array(list.size) { r.bindVocabulary(list[it].model) }
+        }
+    }
 
     private val langs: List<Lang> get() = shared.list
 
@@ -264,6 +296,89 @@ class PredictionEngine private constructor(
     private val decoder = Decoder(config)
     private val logPriors = DoubleArray(langs.size) { if (it == 0) 0.0 else config.secondaryLanguageLogPrior }
 
+    private class ContextSnapshot(
+        val context: PredictionContext,
+        val ctx: List<LangContext>,
+        val rawWeights: DoubleArray,
+        val logWeights: DoubleArray,
+        val nextWordLogWeights: DoubleArray,
+        val weightMap: Map<String, Double>,
+    ) {
+        var neuralH: FloatArray? = null
+        var neuralComputed: Boolean = false
+    }
+
+    private class EngineScratch(langCount: Int) {
+        val hits = DecodeResult()
+        val terms = DoubleArray(langCount)
+        var topBuf = IntArray(16)
+        var subOrder = IntArray(64)
+        var nextIds = IntArray(256)
+        var nextScores = DoubleArray(256)
+        var neuralTokens = IntArray(32)
+        var rerankIdx = IntArray(64)
+        var rerankG = DoubleArray(64)
+        var rerankZ = DoubleArray(64)
+        var ctx0: ContextSnapshot? = null
+        var ctx1: ContextSnapshot? = null
+
+        fun ensureRerank(size: Int) {
+            if (rerankIdx.size < size) {
+                rerankIdx = IntArray(size)
+                rerankG = DoubleArray(size)
+                rerankZ = DoubleArray(size)
+            }
+        }
+
+        fun ensureTopBuf(size: Int): IntArray {
+            if (topBuf.size < size) topBuf = IntArray(size)
+            return topBuf
+        }
+
+        fun ensureSubOrder(size: Int): IntArray {
+            if (subOrder.size < size) subOrder = IntArray(maxOf(size, subOrder.size * 2))
+            return subOrder
+        }
+
+        fun ensureNext(size: Int) {
+            if (nextIds.size < size) {
+                nextIds = IntArray(size)
+                nextScores = DoubleArray(size)
+            }
+        }
+    }
+
+    private val scratches = ThreadLocal.withInitial { EngineScratch(langs.size) }
+
+    private fun resolveContext(context: PredictionContext, scratch: EngineScratch): ContextSnapshot {
+        val c0 = scratch.ctx0
+        if (c0 != null && c0.context == context) return c0
+        val c1 = scratch.ctx1
+        if (c1 != null && c1.context == context) {
+            scratch.ctx1 = c0
+            scratch.ctx0 = c1
+            return c1
+        }
+        val ctx = contextIds(context)
+        val rawWeights = rawLanguageWeights(ctx)
+        val weights = clampWeights(rawWeights, config.minLanguageWeight)
+        val logWeights = DoubleArray(weights.size) { ln(weights[it]) }
+        val rawMax = rawWeights.max()
+        val nwLogWeights = if (langs.size > 1 && rawMax >= 0.90 && config.nextWordMinLanguageWeight < config.minLanguageWeight) {
+            val nw = clampWeights(rawWeights, config.nextWordMinLanguageWeight)
+            DoubleArray(nw.size) { ln(nw[it]) }
+        } else {
+            logWeights
+        }
+        val weightMap = LinkedHashMap<String, Double>(languages.size * 2).apply {
+            for (i in languages.indices) put(languages[i], weights[i])
+        }
+        val snap = ContextSnapshot(context, ctx, rawWeights, logWeights, nwLogWeights, weightMap)
+        scratch.ctx1 = c0
+        scratch.ctx0 = snap
+        return snap
+    }
+
     /** Language tags in model order (index 0 = primary). */
     val languages: List<String> = langs.map { it.model.language }
 
@@ -272,6 +387,9 @@ class PredictionEngine private constructor(
 
     /** The spatial model with this configuration's channel parameters. */
     val spatialModel: SpatialModel get() = spatial
+
+    /** Optional neural reranker attached to this engine, or null. */
+    val reranker: NeuralReranker? get() = shared.reranker
 
     /**
      * Builds lexicons for [models] (index 0 = primary language, at least one model) and the engine around them.
@@ -282,7 +400,8 @@ class PredictionEngine private constructor(
         spatial: SpatialModel = SpatialModel.qwerty(),
         config: EngineConfig = EngineConfig(),
         personalOverlay: PersonalOverlay? = null,
-    ) : this(Languages(buildLanguages(models)), spatial, config, personalOverlay)
+        reranker: NeuralReranker? = null,
+    ) : this(Languages(buildLanguages(models), reranker), spatial, config, personalOverlay)
 
     /** Same models and lexicons with another configuration. */
     fun withConfig(config: EngineConfig): PredictionEngine = PredictionEngine(shared, geometry, config, personalOverlay)
@@ -292,6 +411,10 @@ class PredictionEngine private constructor(
 
     /** Same models and lexicons with another personal overlay (null = none). Cheap; does not rebuild lexicons. */
     fun withPersonalOverlay(overlay: PersonalOverlay?): PredictionEngine = PredictionEngine(shared, geometry, config, overlay)
+
+    /** Same models and lexicons with a neural reranker attached (null = none). */
+    fun withReranker(reranker: NeuralReranker?): PredictionEngine =
+        PredictionEngine(Languages(langs, reranker), geometry, config, personalOverlay)
 
     /**
      * Suggestions for [input] (the letters typed so far for the current word) after [context].
@@ -341,18 +464,52 @@ class PredictionEngine private constructor(
         contextBoost: ((String) -> Double)? = null,
         literalBonus: Double = 0.0,
     ): SuggestResult {
-        val norm = TextFolding.normalizeWord(input.trim())
+        val trimmed = input.trim()
+        val inputHasUpper = trimmed.any { it.isUpperCase() }
+        val norm = TextFolding.normalizeWord(trimmed)
         val kf = TextFolding.keyForm(norm)
-        val ctx = contextIds(context)
-        val weights = languageWeights(context, ctx)
-        val logWeights = DoubleArray(weights.size) { ln(weights[it]) }
-        val weightMap = languages.indices.associate { languages[it] to weights[it] }
-        if (kf.isEmpty()) return nextWord(ctx, logWeights, weightMap, isBlocked, contextBoost)
+        val scratch = scratches.get()
+        val snap = resolveContext(context, scratch)
+        val ctx = snap.ctx
+        val logWeights = snap.logWeights
+        val weightMap = snap.weightMap
+        if (kf.isEmpty()) return nextWord(snap, ctx, snap.nextWordLogWeights, weightMap, isBlocked, contextBoost, scratch)
         val offered = offeredPredicate(norm, isBlocked)
-        val interp = interpret(norm, kf, ctx, logWeights, touches, isProtected, contextBoost, literalBonus.coerceAtLeast(0.0))
-        val all = interp.all
+        val bonus = literalBonus.coerceAtLeast(0.0)
+        var interp = interpret(norm, kf, snap, ctx, logWeights, touches, isProtected, contextBoost, bonus, includeCompletions = true, scratch = scratch)
+        var all = interp.all
         val protectedAgg = interp.protectedAgg
         val literalKnown = interp.literalKnown
+
+        val useTouches = touches != null && touches.size == kf.length && norm == kf
+        var autocorrectAgg = if (protectedAgg != null) {
+            null
+        } else {
+            val literalClass = when {
+                !literalKnown -> LiteralClass.UNKNOWN
+                interp.literalValid -> LiteralClass.VALID
+                else -> LiteralClass.INVALID
+            }
+            decideAutocorrect(norm, kf, all, literalClass, interp.rawUnknownScore, offered, logWeights, bonus, inputHasUpper, useTouches)
+        }
+        // Cost-bounded 3-edit rescue pass for long unknown typos that failed under maxEdits = 2 (<0.3% of calls).
+        if (autocorrectAgg == null && protectedAgg == null && !literalKnown &&
+            kf.length >= config.longRescueLength && kf.length <= config.maxDecodeLength &&
+            config.longRescueMaxEdits > config.maxEdits && TextFolding.isKeyLetters(norm)
+        ) {
+            val rescue = interpret(
+                norm, kf, snap, ctx, logWeights, touches, isProtected, contextBoost, bonus,
+                includeCompletions = true, scratch = scratch, maxEditsOverride = config.longRescueMaxEdits,
+            )
+            val acRescue = decideAutocorrect(
+                norm, kf, rescue.all, LiteralClass.UNKNOWN, rescue.rawUnknownScore, offered, logWeights, bonus, inputHasUpper, useTouches,
+            )
+            if (acRescue != null) {
+                interp = rescue
+                all = rescue.all
+                autocorrectAgg = acRescue
+            }
+        }
 
         val candidates = ArrayList<Candidate>(minOf(all.size, config.maxCandidates))
         val dropInvalid = config.dropInvalidSuggestions
@@ -364,16 +521,6 @@ class PredictionEngine private constructor(
             candidates.add(interp.toCandidate(a))
         }
 
-        val autocorrectAgg = if (protectedAgg != null) {
-            null
-        } else {
-            val literalClass = when {
-                !literalKnown -> LiteralClass.UNKNOWN
-                interp.literalValid -> LiteralClass.VALID
-                else -> LiteralClass.INVALID
-            }
-            decideAutocorrect(norm, kf, all, literalClass, interp.rawUnknownScore, offered, logWeights, interp.literalBonus)
-        }
         val autocorrect = autocorrectAgg?.let { a ->
             val kind = if (a.keyForm == kf) CandidateKind.EXACT else CandidateKind.CORRECTION
             candidates.firstOrNull { it.word == a.surface && it.kind == kind } ?: interp.toCandidate(a, kind, a.fullScore)
@@ -499,13 +646,38 @@ class PredictionEngine private constructor(
         val kf = TextFolding.keyForm(norm)
         val committedNorm = TextFolding.normalizeWord(committed.trim())
         val nextNorm = TextFolding.normalizeWord(next.trim())
-        if (!TextFolding.isKeyLetters(norm) || kf.length < config.minAutocorrectLength || kf.length > config.maxDecodeLength) return null
+        val singleLetterI = config.reviseSingleLetterI && kf.length == 1 && committedNorm == norm &&
+            kf[0] in charArrayOf('o', 'k', 'u', 'j')
+        if (!TextFolding.isKeyLetters(norm) || kf.length > config.maxDecodeLength) return null
+        if (!singleLetterI && kf.length < config.minAutocorrectLength) return null
         if (committedNorm.isEmpty() || TextFolding.keyForm(nextNorm).isEmpty()) return null
         if (isProtected != null && (isProtected(norm) || isProtected(committedNorm))) return null
-        val ctx = contextIds(context)
-        val weights = languageWeights(context, ctx)
-        val logWeights = DoubleArray(weights.size) { ln(weights[it]) }
-        val interp = interpret(norm, kf, ctx, logWeights, touches, isProtected = null)
+        val scratch = scratches.get()
+        val snap = resolveContext(context, scratch)
+        val ctx = snap.ctx
+        val nextIds = IntArray(langs.size) { l -> idOf(langs[l], nextNorm) }
+        val logWeights = if (config.reviseUseNextForLanguage && langs.size > 1) {
+            languageWeightsWithNext(ctx, nextIds)
+        } else {
+            snap.logWeights
+        }
+        if (singleLetterI) {
+            // Only revise single-letter adjacent-key slips ('o', 'k', 'u', 'j') to English "i" when English dominates.
+            val enIdx = langs.indexOfFirst { it.model.language == "en" }
+            if (enIdx < 0 || exp(logWeights[enIdx]) < 0.70) return null
+        }
+        val reviseMaxCost = if (committedNorm == norm) {
+            val useTouchesRev = touches != null && touches.size == kf.length && norm == kf
+            val litCh = Channel.build(kf, spatial, if (useTouchesRev) touches else null)
+            val maxExtra = maxOf(config.reviseMaxExtraCost, config.reviseMaxExtraCostUnknown)
+            minOf(config.maxChannelCost, litCh.literalCost + maxExtra + 0.05).toFloat()
+        } else {
+            config.maxChannelCost.toFloat()
+        }
+        val interp = interpret(
+            norm, kf, snap, ctx, logWeights, touches, isProtected = null, includeCompletions = false,
+            scratch = scratch, maxCostOverride = reviseMaxCost,
+        )
         val offered = offeredPredicate(norm, isBlocked)
 
         // Interpretations: the best full words by left-context score, the committed word and the typed word.
@@ -518,19 +690,27 @@ class PredictionEngine private constructor(
         if (committedAgg == null && !committedIsUnknownLiteral) return null
         val committedKf = committedAgg?.keyForm ?: kf
 
-        val nextIds = IntArray(langs.size) { l -> idOf(langs[l], nextNorm) }
+        val nextUnigrams = DoubleArray(langs.size) { l ->
+            val nid = nextIds[l]
+            if (nid >= 0) langs[l].model.unigramLogProb(nid) else config.oovLogProb
+        }
+        val terms = scratch.terms
         fun right(prevIds: IntArray?): Double {
             var best = Double.NEGATIVE_INFINITY
-            val terms = DoubleArray(langs.size)
-            for ((l, lang) in langs.withIndex()) {
+            for (l in langs.indices) {
                 val nid = nextIds[l]
                 val prev1 = prevIds?.get(l) ?: -1
-                val prev2 = if (prev1 >= 0) ctx[l].prev1 else -1
-                terms[l] = logWeights[l] + if (nid >= 0) lang.model.logProb(nid, prev1, prev2) else config.oovLogProb
-                if (terms[l] > best) best = terms[l]
+                val lp = when {
+                    nid < 0 -> config.oovLogProb
+                    prev1 < 0 -> nextUnigrams[l]
+                    else -> langs[l].model.logProb(nid, prev1, ctx[l].prev1)
+                }
+                val t = logWeights[l] + lp
+                terms[l] = t
+                if (t > best) best = t
             }
             var sum = 0.0
-            for (t in terms) sum += exp(t - best)
+            for (l in langs.indices) sum += exp(terms[l] - best)
             return best + ln(sum)
         }
 
@@ -542,7 +722,7 @@ class PredictionEngine private constructor(
             keyFormMass[keyForm] = keyFormMass[keyForm]?.let { m -> logAdd(m, score) } ?: score
         }
         for (a in hyps) {
-            val r = right(IntArray(langs.size) { l -> a.ids[l] })
+            val r = right(a.ids)
             rightOf[a] = r
             joint[a] = a.fullScore + r
             addMass(a.keyForm, a.fullScore + r)
@@ -571,6 +751,7 @@ class PredictionEngine private constructor(
         var targetMass = Double.NEGATIVE_INFINITY
         for ((keyForm, mass) in keyFormMass) {
             if (keyForm == committedKf || mass <= targetMass) continue
+            if (singleLetterI && keyForm != "i") continue
             val surface = hyps.filter { a ->
                 a.keyForm == keyForm && offered(a) && (a.surface == norm || !config.validTargetsOnly || a.isValid)
             }.maxByOrNull { a -> joint.getValue(a) } ?: continue
@@ -595,14 +776,70 @@ class PredictionEngine private constructor(
             else -> RevisionProposal.CommittedClass.NOT_VALID
         }
         // A short word that is not valid has almost no n-gram successors, so the right context cannot argue against it
-        // (see EngineConfig.reviseInvalidShort).
-        val keptInvalidShort = short && committedClass == RevisionProposal.CommittedClass.NOT_VALID && !config.reviseInvalidShort
+        // (see EngineConfig.reviseInvalidShort). With touch points, a genuine boundary-tap substitution with strong
+        // margin ("tbe" -> "the") is still allowed because the tap itself contradicts the literal key.
+        val isTouchBoundarySub = usedTouches && committedKf == kf && isSubstitution(kf, target.keyForm) &&
+            extraCost <= config.reviseTouchAmbiguityCost
+        val keptInvalidShort = short && committedClass == RevisionProposal.CommittedClass.NOT_VALID &&
+            !config.reviseInvalidShort && !(isTouchBoundarySub && extraCost <= 1.0 && margin >= 6.0)
         // A valid word the user typed exactly as it stands (no autocorrection changed its letters) is never revised
         // unless reviseTypedValidWords: replacing a correctly spelled word is a real-word correction.
         val keptTypedValid = !config.reviseTypedValidWords && committedNorm == norm &&
             (committedClass == RevisionProposal.CommittedClass.LISTED || committedClass == RevisionProposal.CommittedClass.VALID)
-        val passes = margin >= (if (short) config.reviseMarginShort else config.reviseMargin) + keepBonus.coerceAtLeast(0.0) &&
-            rightGain >= config.reviseMinRightGain && extraCost <= config.reviseMaxExtraCost && !tapsContradict &&
+        val wasAutocorrected = committedNorm != norm && committedKf != kf
+        var reqMargin = when {
+            wasAutocorrected -> config.reviseMarginAutocorrected +
+                config.reviseAutocorrectedExtraCostSlope * maxOf(0.0, extraCost)
+            singleLetterI -> 4.0
+            committedClass == RevisionProposal.CommittedClass.UNKNOWN && target.isListed -> config.reviseMarginUnknown
+            committedClass == RevisionProposal.CommittedClass.UNKNOWN && !target.isListed -> maxOf(config.reviseMargin, 6.5)
+            short -> config.reviseMarginShort
+            else -> config.reviseMargin
+        }
+        if (!wasAutocorrected && !singleLetterI && config.reviseLmSlope != 0.0 && config.validityAware && target.isListed &&
+            committedAgg != null && extraCost <= 3.8 &&
+            (committedClass == RevisionProposal.CommittedClass.LISTED ||
+                (committedClass == RevisionProposal.CommittedClass.VALID && config.acronymReliefEnabled && isAllCapsOnly(committedAgg)))
+        ) {
+            val sharedListed = committedClass == RevisionProposal.CommittedClass.LISTED &&
+                langs.indices.any { l ->
+                    val cid = committedAgg.ids[l]
+                    val tid = target.ids[l]
+                    cid >= 0 && tid >= 0 && langs[l].model.isListedWord(cid) && langs[l].model.isListedWord(tid)
+                }
+            if (sharedListed || (committedClass == RevisionProposal.CommittedClass.VALID && config.acronymReliefEnabled && isAllCapsOnly(committedAgg))) {
+                var gap = target.logPmix - committedAgg.logPmix
+                if (config.deltaKnownUnigramGap) gap = minOf(gap, unigramMix(target, logWeights) - unigramMix(committedAgg, logWeights))
+                gap -= config.deltaKnownLmOffset
+                if (gap > 0) {
+                    reqMargin = maxOf(minOf(reqMargin, config.reviseMarginFloor), reqMargin - config.reviseLmSlope * gap)
+                }
+            }
+        }
+        // Strong right-context gain on a 1-edit listed substitution ("geel->heel", "hij->bij", "hour->your", "in->i'm").
+        if (!wasAutocorrected && !singleLetterI && config.reviseRightGainSlope > 0.0 &&
+            committedClass == RevisionProposal.CommittedClass.LISTED && target.isListed &&
+            isSubstitution(kf, target.keyForm) && target.fullEdits == 1 && extraCost <= 4.1 && rightGain > 2.5
+        ) {
+            reqMargin = maxOf(minOf(reqMargin, 3.8), reqMargin - config.reviseRightGainSlope * (rightGain - 2.5))
+        }
+        // Genuine touch-boundary tap substitution: tap geometry itself shows ambiguity between adjacent keys.
+        if (!wasAutocorrected && !singleLetterI && keepBonus <= 0.0 && isTouchBoundarySub && config.reviseTouchAmbiguityDiscount > 0.0) {
+            reqMargin = maxOf(minOf(reqMargin, 3.6), reqMargin - config.reviseTouchAmbiguityDiscount)
+        }
+        val reqRightGain = when {
+            wasAutocorrected -> config.reviseMinRightGainAutocorrected
+            singleLetterI -> 1.7
+            isTouchBoundarySub -> minOf(config.reviseMinRightGain, config.reviseMinRightGainTouchAmbiguous)
+            else -> config.reviseMinRightGain
+        }
+        val maxExtraCost = when {
+            wasAutocorrected -> config.reviseAutocorrectedMaxExtraCost
+            committedClass == RevisionProposal.CommittedClass.UNKNOWN -> config.reviseMaxExtraCostUnknown
+            else -> config.reviseMaxExtraCost
+        }
+        val passes = margin >= reqMargin + keepBonus.coerceAtLeast(0.0) &&
+            rightGain >= reqRightGain && extraCost <= maxExtraCost && !tapsContradict &&
             !keptInvalidShort && !keptTypedValid
 
         // Posterior over the interpretations scored here.
@@ -678,22 +915,38 @@ class PredictionEngine private constructor(
     private fun interpret(
         norm: String,
         kf: String,
+        snap: ContextSnapshot,
         ctx: List<LangContext>,
         logWeights: DoubleArray,
         touches: List<TouchPoint>?,
         isProtected: ((String) -> Boolean)?,
         contextBoost: ((String) -> Double)? = null,
         literalBonus: Double = 0.0,
+        includeCompletions: Boolean = true,
+        scratch: EngineScratch = scratches.get(),
+        maxEditsOverride: Int = -1,
+        maxCostOverride: Float = config.maxChannelCost.toFloat(),
     ): Interpretation {
         val n = kf.length
         val exactOnly = n > config.maxDecodeLength
-        val maxEdits = if (n <= config.shortInputLength) config.maxEditsShort else config.maxEdits
         val useTouches = touches != null && touches.size == n && norm == kf
+        val short2Enabled = maxEditsOverride < 0 && n in 2..config.shortInputLength &&
+            config.shortMaxEdits2Cost > 0.0 && config.maxEditsShort < 2 && config.maxEdits >= 2 &&
+            (!config.shortMaxEdits2TouchesOnly || useTouches)
+        val maxEdits = when {
+            maxEditsOverride >= 0 -> maxEditsOverride
+            short2Enabled -> 2
+            n <= config.shortInputLength -> config.maxEditsShort
+            else -> config.maxEdits
+        }
+        val maxCostAtMaxEdit = if (short2Enabled) config.shortMaxEdits2Cost.toFloat() else config.maxChannelCost.toFloat()
+        val maxSubtreeEdits = if (short2Enabled) config.maxEditsShort else maxEdits
         val channel = Channel.build(kf, spatial, if (useTouches) touches else null)
-        val aggs = HashMap<String, Agg>(256)
-        val hits = DecodeResult()
-        val topBuf = IntArray(config.completionsPerSubtree.coerceAtLeast(1))
-        for ((l, lang) in sources.withIndex()) {
+        val aggs = HashMap<String, Agg>(if (includeCompletions) 256 else 64)
+        val hits = scratch.hits
+        val topBuf = scratch.ensureTopBuf(config.completionsPerSubtree.coerceAtLeast(1))
+        for (l in sources.indices) {
+            val lang = sources[l]
             val lex = lang.lexicon
             if (exactOnly) {
                 // The search would allocate (n + 1)^2 cells for an answer that can only be the exact key form.
@@ -708,7 +961,31 @@ class PredictionEngine private constructor(
                 }
                 continue
             }
-            decoder.decode(lex, channel, maxEdits, hits)
+            val subCostCap = if (includeCompletions) {
+                val range = lex.prefixRange(kf)
+                val hasExactCompl = range.first < range.last &&
+                    (range.last - range.first > 1 || lex.keyLength(range.first) > kf.length)
+                if (hasExactCompl) {
+                    minOf(maxCostOverride, channel.literalCost + config.completionBeam.toFloat() + 0.01f)
+                } else {
+                    maxCostOverride
+                }
+            } else {
+                maxCostOverride
+            }
+            val callMaxCost = if (n < config.minAutocorrectLength && includeCompletions && subCostCap < maxCostOverride) {
+                subCostCap
+            } else {
+                maxCostOverride
+            }
+            val sameLenMaxEdit = short2Enabled && config.shortMaxEdits2SameLengthOnly && includeCompletions
+            val maxDepthOverride = if (sameLenMaxEdit) n + 1 else -1
+            decoder.decode(
+                lex, channel, maxEdits, hits, includeSubtrees = includeCompletions,
+                maxCostAtMaxEdit = maxCostAtMaxEdit, maxSubtreeEdits = maxSubtreeEdits,
+                maxCostOverride = callMaxCost, maxSubtreeCost = subCostCap,
+                maxDepthOverride = maxDepthOverride, sameLengthAtMaxEdit = sameLenMaxEdit,
+            )
             for (h in 0 until hits.fullCount) {
                 val pos = hits.fullPos[h]
                 val cost = hits.fullCost[h]
@@ -720,7 +997,9 @@ class PredictionEngine private constructor(
                     }
                 }
             }
-            if (hits.subtreeCount > 0) expandCompletions(l, lang, ctx.getOrNull(l), hits, aggs, topBuf)
+            if (includeCompletions && hits.subtreeCount > 0) {
+                expandCompletions(l, lang, ctx.getOrNull(l), kf, hits, aggs, topBuf, scratch)
+            }
         }
 
         // A protected literal is a known word with its typed spelling, even if no lexicon has it.
@@ -738,8 +1017,9 @@ class PredictionEngine private constructor(
         // Language-model scores.
         val alpha = config.alpha
         val all = ArrayList<Agg>(aggs.size)
+        val terms = scratch.terms
         for (agg in aggs.values) {
-            scoreLm(agg, ctx, logWeights)
+            scoreLm(agg, ctx, logWeights, terms)
             if (contextBoost != null) agg.logPmix += contextBoost(agg.surface).coerceAtLeast(0.0)
             if (agg === protectedAgg && !agg.isPersonal && agg.ids.all { it < 0 }) {
                 agg.logPmix = logAdd(agg.logPmix, config.personalWordLogProb)
@@ -761,6 +1041,32 @@ class PredictionEngine private constructor(
             agg.score = max(fullScore, complScore)
             all.add(agg)
         }
+        all.sortWith(compareByDescending<Agg> { it.score }.thenBy { it.surface })
+        // Optional neural reranking of top completions and full-word hypotheses using the cached context vector h.
+        if (shared.reranker != null && config.neuralEnabled && all.size >= 2) {
+            var reranked = false
+            if (includeCompletions && config.neuralCompletionWeight > 0.0 && config.neuralCompletionMaxCandidates > 0) {
+                // On a live keyboard `snap.neuralComputed` is already true from `nextWord()` at empty input (~5 us).
+                // On cold full-word calls, only run a Transformer prefill for single-letter prefixes.
+                if (snap.neuralComputed || kf.length == 1) {
+                    val h = neuralContextVector(snap, scratch)
+                    if (h != null && rerankCompletions(h, all, config.neuralCompletionMaxCandidates, config.neuralCompletionWeight, scratch)) {
+                        reranked = true
+                    }
+                }
+            }
+            if (config.neuralAutocorrectWeight > 0.0 && config.neuralAutocorrectMaxCandidates > 0) {
+                if (shouldRerankFullWords(all, kf, snap.neuralComputed)) {
+                    val h = neuralContextVector(snap, scratch)
+                    if (h != null && rerankFullWords(h, kf, all, config.neuralAutocorrectMaxCandidates, config.neuralAutocorrectWeight, alpha, scratch)) {
+                        reranked = true
+                    }
+                }
+            }
+            if (reranked) {
+                all.sortWith(compareByDescending<Agg> { it.score }.thenBy { it.surface })
+            }
+        }
         val literalKnown = protectedAgg != null || aggs.values.any { it.keyForm == kf && it.fullCost < INF }
         // A literal whose key form has no valid surface ("grea", "mischien") is replaced more readily (deltaInvalid).
         val literalValid = protectedAgg != null || !config.validityAware ||
@@ -775,7 +1081,6 @@ class PredictionEngine private constructor(
         var sum = if (unknownScore > Double.NEGATIVE_INFINITY) exp(unknownScore - maxScore) else 0.0
         for (a in all) sum += exp(a.score - maxScore)
         val lse = maxScore + ln(sum)
-        all.sortWith(compareByDescending<Agg> { it.score }.thenBy { it.surface })
         return Interpretation(
             norm, kf, aggs, all, lse, literalKnown, literalValid, rawUnknownScore, unknownScore, protectedAgg,
             channel.literalCost, literalBonus,
@@ -797,6 +1102,9 @@ class PredictionEngine private constructor(
         var complScore = Double.NEGATIVE_INFINITY
         var isCompletion = false
         var isPersonal = false
+        /** Optional pre-computed logProb from `topNextInto` for language 0 and 1 (NaN if unset). */
+        var preLp0 = Double.NaN
+        var preLp1 = Double.NaN
         /** A valid word in at least one language, a personal word or a protected literal. */
         var isValid = true
         /** A dictionary word ([WordLanguageModel.isListedWord]) of at least one language and not a personal word. */
@@ -823,7 +1131,12 @@ class PredictionEngine private constructor(
 
     private fun aggFor(aggs: HashMap<String, Agg>, lex: Lexicon, l: Int, id: Int, pos: Int): Agg {
         val surface = lex.model.word(id)
-        val agg = aggs.getOrPut(surface) { Agg(surface, lex.keyForm(pos), sources.size) }
+        var agg = aggs[surface]
+        if (agg == null) {
+            val kf = if (TextFolding.isKeyLetters(surface)) surface else lex.keyForm(pos)
+            agg = Agg(surface, kf, sources.size)
+            aggs[surface] = agg
+        }
         agg.ids[l] = id
         return agg
     }
@@ -888,19 +1201,28 @@ class PredictionEngine private constructor(
         }
     }
 
-    private fun languageWeights(context: PredictionContext, ctx: List<LangContext>): DoubleArray {
+    private fun rawLanguageWeights(ctx: List<LangContext>): DoubleArray {
         val l = langs.size
         val s = DoubleArray(l) { logPriors[it] }
+        val uMix = config.languageEvidenceUnigramMix.coerceIn(0.0, 1.0)
+        val oov = config.oovLogProb
         for (i in 0 until l) {
+            val model = langs[i].model
             val c = ctx[i]
             val m = c.evidenceIds.size
             var acc = 0.0
             for (j in 0 until m) {
                 val id = c.evidenceIds[j]
                 val lp = if (id >= 0) {
-                    max(langs[i].model.logProb(id, c.evidencePrev1[j], c.evidencePrev2[j]), config.oovLogProb)
+                    val clp = max(model.logProb(id, c.evidencePrev1[j], c.evidencePrev2[j]), oov)
+                    if (uMix > 0.0 && m >= 2 && model.usesContext) {
+                        val ulp = max(model.unigramLogProb(id), oov)
+                        (1.0 - uMix) * clp + uMix * ulp
+                    } else {
+                        clp
+                    }
                 } else {
-                    config.oovLogProb
+                    oov
                 }
                 acc += config.languageEvidenceDecay.pow(m - 1 - j) * lp
             }
@@ -908,21 +1230,127 @@ class PredictionEngine private constructor(
         }
         val mx = s.max()
         val w = DoubleArray(l) { exp(s[it] - mx) }
-        var sum = w.sum()
-        for (i in 0 until l) w[i] = max(w[i] / sum, config.minLanguageWeight)
-        sum = w.sum()
+        val sum = w.sum()
         for (i in 0 until l) w[i] /= sum
         return w
     }
 
+    private fun clampWeights(raw: DoubleArray, minWeight: Double): DoubleArray {
+        val l = raw.size
+        val w = DoubleArray(l) { max(raw[it], minWeight) }
+        val sum = w.sum()
+        for (i in 0 until l) w[i] /= sum
+        return w
+    }
+
+    private fun languageWeightsWithNext(ctx: List<LangContext>, nextIds: IntArray): DoubleArray {
+        val l = langs.size
+        val s = DoubleArray(l) { logPriors[it] }
+        val uMix = config.languageEvidenceUnigramMix.coerceIn(0.0, 1.0)
+        val oov = config.oovLogProb
+        val decay = config.languageEvidenceDecay
+        for (i in 0 until l) {
+            val model = langs[i].model
+            val c = ctx[i]
+            val m = c.evidenceIds.size
+            var acc = 0.0
+            for (j in 0 until m) {
+                val id = c.evidenceIds[j]
+                val lp = if (id >= 0) {
+                    val clp = max(model.logProb(id, c.evidencePrev1[j], c.evidencePrev2[j]), oov)
+                    if (uMix > 0.0 && m >= 2 && model.usesContext) {
+                        val ulp = max(model.unigramLogProb(id), oov)
+                        (1.0 - uMix) * clp + uMix * ulp
+                    } else {
+                        clp
+                    }
+                } else {
+                    oov
+                }
+                acc += decay.pow(m - j) * lp
+            }
+            // Add next word's unigram evidence (since the previous word between ctx and next is being revised).
+            val nid = nextIds[i]
+            val nlp = if (nid >= 0) max(model.unigramLogProb(nid), oov) else oov
+            acc += nlp
+            s[i] += config.languageEvidenceWeight * acc
+        }
+        val mx = s.max()
+        val w = DoubleArray(l) { exp(s[it] - mx) }
+        var sum = w.sum()
+        for (i in 0 until l) w[i] = max(w[i] / sum, config.minLanguageWeight)
+        sum = w.sum()
+        return DoubleArray(l) { ln(w[it] / sum) }
+    }
+
+    private fun isAllCapsOnly(a: Agg): Boolean {
+        var found = false
+        for (l in langs.indices) {
+            val id = a.ids[l]
+            if (id < 0) continue
+            val m = langs[l].model
+            if (!m.isValidWord(id)) continue
+            found = true
+            if (!m.isAllCaps(id)) return false
+        }
+        return found
+    }
+
+    private fun isTitleNameOnly(a: Agg): Boolean {
+        var found = false
+        for (l in langs.indices) {
+            val id = a.ids[l]
+            if (id < 0) continue
+            val m = langs[l].model
+            if (!m.isValidWord(id)) continue
+            found = true
+            if (!m.isCapitalized(id) || m.isAllCaps(id) || m.isListedWord(id)) return false
+        }
+        return found
+    }
+
     /** Successor ids of the context sorted by lexicon position, for range queries during completion. */
-    private fun successors(lang: Lang, c: LangContext?): Pair<IntArray, IntArray> {
+    private fun successors(lang: Lang, c: LangContext?, scratch: EngineScratch): Pair<IntArray, IntArray> {
         if (c == null) return NO_SUCCESSORS
         c.successors?.let { return it }
-        val next = if (config.contextSuccessors > 0) lang.model.topNext(c.prev1, c.prev2, config.contextSuccessors) else emptyList()
-        val pairs = next.mapNotNull { sw -> lang.lexicon.positionOf(sw.id).takeIf { it >= 0 }?.let { it to sw.id } }
-            .sortedBy { it.first }
-        val result = IntArray(pairs.size) { pairs[it].first } to IntArray(pairs.size) { pairs[it].second }
+        val limit = config.contextSuccessors
+        if (limit <= 0) {
+            c.successors = NO_SUCCESSORS
+            return NO_SUCCESSORS
+        }
+        scratch.ensureNext(limit)
+        val count = lang.model.topNextInto(c.prev1, c.prev2, limit, scratch.nextIds, scratch.nextScores)
+        val lex = lang.lexicon
+        val posArr = IntArray(count)
+        val idArr = IntArray(count)
+        var m = 0
+        for (i in 0 until count) {
+            val id = scratch.nextIds[i]
+            val pos = lex.positionOf(id)
+            if (pos >= 0) {
+                posArr[m] = pos
+                idArr[m] = id
+                m++
+            }
+        }
+        // Sort parallel arrays (posArr, idArr) ascending by posArr (m <= 256, Shell/insertion sort is fast & alloc-free).
+        var gap = m ushr 1
+        while (gap > 0) {
+            for (i in gap until m) {
+                val pv = posArr[i]
+                val iv = idArr[i]
+                var j = i
+                while (j >= gap && posArr[j - gap] > pv) {
+                    posArr[j] = posArr[j - gap]
+                    idArr[j] = idArr[j - gap]
+                    j -= gap
+                }
+                posArr[j] = pv
+                idArr[j] = iv
+            }
+            gap = gap ushr 1
+        }
+        val result = if (m == count) posArr to idArr else posArr.copyOf(m) to idArr.copyOf(m)
         c.successors = result
         return result
     }
@@ -932,29 +1360,81 @@ class PredictionEngine private constructor(
         l: Int,
         lang: Lang,
         c: LangContext?,
+        kf: String,
         hits: DecodeResult,
         aggs: HashMap<String, Agg>,
         topBuf: IntArray,
+        scratch: EngineScratch,
     ) {
         val lex = lang.lexicon
-        val order = (0 until hits.subtreeCount).sortedBy { hits.subCost[it] }
-        val bestCost = hits.subCost[order[0]]
-        val (succPos, succIds) = successors(lang, c)
+        val nSub = hits.subtreeCount
+        val order = scratch.ensureSubOrder(nSub)
+        val subCost = hits.subCost
+        for (i in 0 until nSub) order[i] = i
+        // Primitive insertion sort by subCost ascending (stable, zero Integer boxing).
+        for (i in 1 until nSub) {
+            val idx = order[i]
+            val cost = subCost[idx]
+            var j = i - 1
+            while (j >= 0 && subCost[order[j]] > cost) {
+                order[j + 1] = order[j]
+                j--
+            }
+            order[j + 1] = idx
+        }
+        val bestCost = subCost[order[0]]
+        var succPair: Pair<IntArray, IntArray>? = null
         var expanded = 0
-        for (s in order) {
-            val cost = hits.subCost[s]
+        val kTop = config.completionsPerSubtree.coerceAtLeast(1)
+        val exactLimit = if (shared.reranker != null && config.neuralEnabled && config.neuralCompletionWeight > 0.0) {
+            maxOf(config.exactPrefixCompletionsLimit, config.neuralCompletionMaxCandidates).coerceAtLeast(1)
+        } else {
+            config.exactPrefixCompletionsLimit.coerceAtLeast(1)
+        }
+        for (o in 0 until nSub) {
+            val s = order[o]
+            val cost = subCost[s]
             if (expanded >= config.maxCompletionSubtrees || cost > bestCost + config.completionBeam) break
             expanded++
             val from = if (hits.subOwnWord[s]) hits.subLo[s] + 1 else hits.subLo[s]
             val hi = hits.subHi[s]
             val edits = hits.subEdits[s]
-            val count = lex.topByUnigram(from, hi, topBuf.size, topBuf)
+            // For the exact-prefix subtree, query native context-conditioned topCompletionsInto when available
+            // so strong contextual completions outside top-8 unigrams and top-256 global successors are never missed.
+            if (config.useExactPrefixCompletions && c != null && edits == 0 && hits.subDepth[s] == kf.length) {
+                scratch.ensureNext(exactLimit)
+                val nExact = lang.model.topCompletionsInto(kf, c.prev1, c.prev2, exactLimit, scratch.nextIds, scratch.nextScores)
+                if (nExact >= 0) {
+                    val idsBuf = scratch.nextIds
+                    val scoresBuf = scratch.nextScores
+                    for (t in 0 until nExact) {
+                        val id = idsBuf[t]
+                        val pos = lex.positionOf(id)
+                        if (pos !in from until hi) continue
+                        val agg = aggFor(aggs, lex, l, id, pos)
+                        if (l == 0) agg.preLp0 = scoresBuf[t]
+                        else if (l == 1) agg.preLp1 = scoresBuf[t]
+                        addCompletion(agg, cost, edits)
+                    }
+                    // Also include unigram top-k for exact prefix (cheap RMQ) so display surface groups stay complete.
+                    val count = lex.topByUnigram(from, hi, kTop, topBuf)
+                    for (t in 0 until count) {
+                        val pos = topBuf[t]
+                        for (g in 0 until lex.groupSize(pos)) {
+                            addCompletion(aggFor(aggs, lex, l, lex.groupId(pos, g), pos), cost, edits)
+                        }
+                    }
+                    continue
+                }
+            }
+            val count = lex.topByUnigram(from, hi, kTop, topBuf)
             for (t in 0 until count) {
                 val pos = topBuf[t]
                 for (g in 0 until lex.groupSize(pos)) {
                     addCompletion(aggFor(aggs, lex, l, lex.groupId(pos, g), pos), cost, edits)
                 }
             }
+            val (succPos, succIds) = succPair ?: successors(lang, c, scratch).also { succPair = it }
             var j = lowerBound(succPos, from)
             while (j < succPos.size && succPos[j] < hi) {
                 addCompletion(aggFor(aggs, lex, l, succIds[j], succPos[j]), cost, edits)
@@ -970,15 +1450,47 @@ class PredictionEngine private constructor(
         }
     }
 
-    private fun scoreLm(agg: Agg, ctx: List<LangContext>, logWeights: DoubleArray) {
+    private fun scoreLm(agg: Agg, ctx: List<LangContext>, logWeights: DoubleArray, terms: DoubleArray) {
         var best = Double.NEGATIVE_INFINITY
         var bestLang = 0
-        val terms = DoubleArray(langs.size)
         var valid = false
         var listed = false
-        for ((l, lang) in langs.withIndex()) {
+        val cross = shared.crossIds
+        val resolvedPair = cross != null && langs.size == 2 && (agg.ids[0] >= 0 || agg.ids[1] >= 0)
+        if (resolvedPair) {
+            var id0 = agg.ids[0]
+            var id1 = agg.ids[1]
+            if (id0 < 0) {
+                val cached = cross[1][id1]
+                id0 = if (cached != UNCOMPUTED_ID) {
+                    cached
+                } else {
+                    val found = langs[0].model.wordId(agg.surface)
+                    cross[1][id1] = found
+                    if (found >= 0) cross[0][found] = id1
+                    found
+                }
+                agg.ids[0] = id0
+            } else if (id1 < 0) {
+                val cached = cross[0][id0]
+                id1 = if (cached != UNCOMPUTED_ID) {
+                    cached
+                } else {
+                    val found = langs[1].model.wordId(agg.surface)
+                    cross[0][id0] = found
+                    if (found >= 0) cross[1][found] = id0
+                    found
+                }
+                agg.ids[1] = id1
+            } else {
+                if (cross[0][id0] == UNCOMPUTED_ID) cross[0][id0] = id1
+                if (cross[1][id1] == UNCOMPUTED_ID) cross[1][id1] = id0
+            }
+        }
+        for (l in langs.indices) {
+            val lang = langs[l]
             var id = agg.ids[l]
-            if (id < 0) {
+            if (id < 0 && !resolvedPair) {
                 id = lang.model.wordId(agg.surface)
                 agg.ids[l] = id
             }
@@ -986,16 +1498,28 @@ class PredictionEngine private constructor(
                 if (!valid) valid = lang.model.isValidWord(id)
                 if (!listed) listed = lang.model.isListedWord(id)
             }
-            val c = ctx[l]
-            val lp = if (id >= 0) lang.model.logProb(id, c.prev1, c.prev2) else config.oovLogProb
-            terms[l] = logWeights[l] + lp
-            if (terms[l] > best) {
-                best = terms[l]
+            val pre = when (l) {
+                0 -> agg.preLp0
+                1 -> agg.preLp1
+                else -> Double.NaN
+            }
+            val lp = when {
+                id < 0 -> config.oovLogProb
+                !pre.isNaN() -> pre
+                else -> {
+                    val c = ctx[l]
+                    lang.model.logProb(id, c.prev1, c.prev2)
+                }
+            }
+            val t = logWeights[l] + lp
+            terms[l] = t
+            if (t > best) {
+                best = t
                 bestLang = l
             }
         }
         var sum = 0.0
-        for (t in terms) sum += exp(t - best)
+        for (l in langs.indices) sum += exp(terms[l] - best)
         var logPmix = best + ln(sum)
         if (overlayIndex >= 0) {
             val overlay = personalOverlay!!
@@ -1058,6 +1582,8 @@ class PredictionEngine private constructor(
         offered: (Agg) -> Boolean,
         logWeights: DoubleArray,
         literalBonus: Double = 0.0,
+        inputHasUpper: Boolean = false,
+        useTouches: Boolean = false,
     ): Agg? {
         if (!config.autocorrectEnabled) return null
         if (!TextFolding.isKeyLetters(norm) || kf.length < config.minAutocorrectLength) return null
@@ -1072,19 +1598,23 @@ class PredictionEngine private constructor(
         for (a in full) sum += exp(a.fullScore - mx)
         val lse = mx + ln(sum)
         val validOnly = config.validTargetsOnly
-        // Probability mass and best surface per key form.
+        val ctxTargetMinGain = config.contextValidTargetMinGain
+        val short = kf.length <= config.shortInputLength
         val mass = HashMap<String, Double>()
         val bestSurface = HashMap<String, Agg>()
         val targetKeyForms = HashSet<String>()
         for (a in full) {
             mass[a.keyForm] = (mass[a.keyForm] ?: 0.0) + exp(a.fullScore - lse)
-            if (validOnly && !a.isValid) continue
+            if (short && config.shortMaxEdits2SameLengthOnly && a.fullEdits >= 2 && a.keyForm.length != kf.length) continue
+            val contextEligible = !a.isValid && literalClass == LiteralClass.UNKNOWN &&
+                ctxTargetMinGain > 0.0 && a.keyForm.length >= 5 && langs[a.bestLang].model.usesContext &&
+                (a.logPmix - unigramMix(a, logWeights) >= ctxTargetMinGain)
+            if (validOnly && !a.isValid && !contextEligible) continue
             targetKeyForms.add(a.keyForm)
             if (!offered(a)) continue
             val cur = bestSurface[a.keyForm]
             if (cur == null || a.fullScore > cur.fullScore) bestSurface[a.keyForm] = a
         }
-        val short = kf.length <= config.shortInputLength
         val bestOther = mass.entries.filter { it.key != kf && it.key in targetKeyForms }.maxByOrNull { it.value }
         if (!asUnknown) {
             val pLit = mass[kf] ?: 0.0
@@ -1097,32 +1627,60 @@ class PredictionEngine private constructor(
                     short -> config.deltaKnownShort
                     else -> config.deltaKnown
                 }
-                if (config.deltaKnownLmSlope != 0.0 && target != null && literalClass == LiteralClass.VALID) {
-                    // Real-word errors between dictionary words: the more the typed word is rarer than the target,
-                    // both in general and in this context, the less evidence the whole score needs
-                    // ("kun je de deur op slot den" -> "doen"). Names and chat words are never relaxed.
+                if (target != null && literalClass == LiteralClass.VALID) {
                     var litLm = Double.NEGATIVE_INFINITY
                     var litUni = Double.NEGATIVE_INFINITY
                     var litCost = INF
-                    var listed = false
+                    var listedAny = false
+                    var allCapsOnly = true
+                    var titleNameOnly = true
+                    val litListedInLang = BooleanArray(langs.size)
                     for (a in full) {
                         if (a.keyForm != kf) continue
-                        if (a.isListed) listed = true
+                        if (a.isListed) listedAny = true
+                        for (l in langs.indices) {
+                            val id = a.ids[l]
+                            if (id >= 0 && langs[l].model.isListedWord(id)) litListedInLang[l] = true
+                        }
+                        if (a.isValid) {
+                            if (!isAllCapsOnly(a)) allCapsOnly = false
+                            if (!isTitleNameOnly(a)) titleNameOnly = false
+                        }
                         if (a.logPmix > litLm) litLm = a.logPmix
                         val u = unigramMix(a, logWeights)
                         if (u > litUni) litUni = u
                         if (a.fullCost < litCost) litCost = a.fullCost
                     }
-                    // Only for slips of the hand (near keys, a dropped or swapped letter), never for an unrelated
-                    // extra letter or a far key: "nice tho" stays.
-                    val cheap = target.fullCost - litCost <= config.deltaKnownLmMaxEditCost
-                    if (listed && target.isListed && cheap) {
-                        var gap = target.logPmix - litLm
-                        if (config.deltaKnownUnigramGap) gap = minOf(gap, unigramMix(target, logWeights) - litUni)
-                        gap -= config.deltaKnownLmOffset
-                        if (gap > 0) {
-                            delta = maxOf(minOf(delta, config.deltaKnownFloor), delta - config.deltaKnownLmSlope * gap)
+                    // Valid unlisted title-case proper names ("Daan") require a higher real-word margin when a curated
+                    // word list is active (target.isListed), preventing repeat-insertion into function words ("dan").
+                    if (config.validityAware && kf.length >= 4 && !listedAny && titleNameOnly && target.isListed &&
+                        target.logPmix - litLm < config.deltaNameMaxLmGap
+                    ) {
+                        delta = maxOf(delta, config.deltaName)
+                    }
+                    if (config.deltaKnownLmSlope != 0.0) {
+                        val sharedListed = listedAny && target.isListed && langs.indices.any { l ->
+                            val tid = target.ids[l]
+                            tid >= 0 && langs[l].model.isListedWord(tid) && litListedInLang[l]
                         }
+                        val acronymEligible = config.acronymReliefEnabled && config.validityAware &&
+                            !inputHasUpper && !listedAny && allCapsOnly && target.isListed
+                        val cheap = target.fullCost - litCost <= config.deltaKnownLmMaxEditCost
+                        if ((sharedListed || acronymEligible) && cheap) {
+                            var gap = target.logPmix - litLm
+                            if (config.deltaKnownUnigramGap) gap = minOf(gap, unigramMix(target, logWeights) - litUni)
+                            gap -= config.deltaKnownLmOffset
+                            if (gap > 0) {
+                                delta = maxOf(minOf(delta, config.deltaKnownFloor), delta - config.deltaKnownLmSlope * gap)
+                            }
+                        }
+                    }
+                    // Genuine touch-boundary substitution on forward pass (helps end-of-sentence boundary slips).
+                    if (useTouches && literalBonus <= 0.0 && config.touchAmbiguityDiscount > 0.0 &&
+                        isSubstitution(kf, target.keyForm) && target.fullEdits == 1 &&
+                        target.fullCost - litCost <= config.touchAmbiguityCost
+                    ) {
+                        delta = maxOf(minOf(delta, 2.5), delta - config.touchAmbiguityDiscount)
                     }
                 }
                 if (ln(bestOther.value) - ln(pLit) >= delta + literalBonus) return target
@@ -1131,9 +1689,20 @@ class PredictionEngine private constructor(
             if (top.surface == norm) return null
             // The typed spelling is not a word ("dont" when only "don't" exists): use the key form's best surface.
             val own = full.firstOrNull { it.surface == norm } ?: return top
+            // An invalid vocabulary spelling ("ruine" vs valid "ruïne") switches immediately unless protected by literalBonus.
+            if (config.validityAware && !own.isValid && top.isValid) {
+                var others = 0.0
+                for (a in full) if (a.keyForm == kf && a !== own && a.isValid) others += exp(a.fullScore - own.fullScore)
+                return if (others > 0.0 && ln(others) >= literalBonus) top else null
+            }
             var others = 0.0
             for (a in full) if (a.keyForm == kf && a !== own) others += exp(a.fullScore - own.fullScore)
-            return if (others > 0.0 && ln(others) >= config.surfaceSwitchMargin + literalBonus) top else null
+            val switchMargin = if (config.validityAware && !own.isListed && top.isListed) {
+                config.surfaceSwitchMarginUnlisted
+            } else {
+                config.surfaceSwitchMargin
+            }
+            return if (others > 0.0 && ln(others) >= switchMargin + literalBonus) top else null
         }
         if (bestOther == null || kf.length < config.minUnknownAutocorrectLength) return null
         // Words that start with exactly the typed letters explain them as well (an unfinished word, or an unknown
@@ -1144,42 +1713,377 @@ class PredictionEngine private constructor(
         var prefixMass = 0.0
         for (a in all) {
             if (a.complEdits == 0 && a.complScore > Double.NEGATIVE_INFINITY && a.keyForm.length > kf.length &&
-                a.keyForm.startsWith(kf) && a.keyForm != skipOwn
+                a.keyForm.startsWith(kf) && a.keyForm != skipOwn && (!validOnly || a.isValid)
             ) {
                 prefixMass += exp(a.complScore - lse)
             }
         }
         val tau = if (short) config.tauUnknownShort else config.tauUnknown
-        return if (bestOther.value / (1.0 + prefixMass) >= tau) bestSurface[bestOther.key] else null
+        return if (bestOther.value / (1.0 + config.prefixMassScale * prefixMass) >= tau) bestSurface[bestOther.key] else null
+    }
+
+    private fun neuralContextVector(snap: ContextSnapshot, scratch: EngineScratch): FloatArray? {
+        val r = shared.reranker ?: return null
+        if (snap.neuralComputed) return snap.neuralH
+        var domIdx = 0
+        var domW = snap.rawWeights[0]
+        for (i in 1 until snap.rawWeights.size) {
+            if (snap.rawWeights[i] > domW) {
+                domW = snap.rawWeights[i]
+                domIdx = i
+            }
+        }
+        val bosTok = if (domW >= 0.55) {
+            when (langs[domIdx].model.language) {
+                "nl" -> NeuralReranker.BOS_NL_ID
+                "en" -> NeuralReranker.BOS_EN_ID
+                else -> NeuralReranker.BOS_ID
+            }
+        } else {
+            NeuralReranker.BOS_ID
+        }
+        val words = snap.context.words
+        val maxWords = r.maxCtx - 1
+        val start = maxOf(0, words.size - maxWords)
+        val tokBuf = if (scratch.neuralTokens.size >= r.maxCtx) {
+            scratch.neuralTokens
+        } else {
+            IntArray(r.maxCtx).also { scratch.neuralTokens = it }
+        }
+        var len = 0
+        tokBuf[len++] = bosTok
+        for (i in start until words.size) {
+            tokBuf[len++] = r.tokenId(TextFolding.normalizeWord(words[i]))
+        }
+        val h = r.encodeContext(tokBuf, len).copyOf()
+        snap.neuralH = h
+        snap.neuralComputed = true
+        return h
+    }
+
+    private fun neuralIdOf(a: Agg): Int {
+        val maps = shared.neuralMaps ?: return NeuralReranker.UNK_ID
+        for (l in langs.indices) {
+            val id = a.ids[l]
+            if (id >= 0) {
+                val nid = maps[l][id].toInt() and 0xFFFF
+                if (nid != NeuralReranker.UNK_ID) return nid
+            }
+        }
+        return NeuralReranker.UNK_ID
+    }
+
+    private fun rerankCompletions(
+        h: FloatArray,
+        all: List<Agg>,
+        maxCands: Int,
+        beta: Double,
+        scratch: EngineScratch,
+    ): Boolean {
+        val r = shared.reranker ?: return false
+        scratch.ensureRerank(maxCands)
+        val idxBuf = scratch.rerankIdx
+        val gBuf = scratch.rerankG
+        val zBuf = scratch.rerankZ
+        val invTemp = 1.0 / config.neuralTemperature.coerceAtLeast(1e-3)
+        var count = 0
+        var scanned = 0
+        var maxG = Double.NEGATIVE_INFINITY
+        var maxZ = Double.NEGATIVE_INFINITY
+        for (i in all.indices) {
+            val a = all[i]
+            if (a.complEdits != 0 || a.complScore <= Double.NEGATIVE_INFINITY) continue
+            if (scanned >= maxCands) break
+            scanned++
+            val nid = neuralIdOf(a)
+            if (nid == NeuralReranker.UNK_ID) continue
+            val z = r.scoreCandidate(h, nid).toDouble() * invTemp
+            if (z.isNaN()) continue
+            val g = a.logPmix
+            idxBuf[count] = i
+            gBuf[count] = g
+            zBuf[count] = z
+            if (g > maxG) maxG = g
+            if (z > maxZ) maxZ = z
+            count++
+        }
+        if (count < 2) return false
+        if (config.neuralCenteredMode) {
+            var sumZ = 0.0
+            for (k in 0 until count) sumZ += zBuf[k]
+            val meanZ = sumZ / count
+            for (k in 0 until count) {
+                val a = all[idxBuf[k]]
+                val delta = beta * (zBuf[k] - meanZ)
+                a.complScore += delta
+                a.isCompletion = a.complScore > a.fullScore
+                a.score = max(a.fullScore, a.complScore)
+            }
+        } else {
+            var sumG = 0.0
+            var sumZ = 0.0
+            for (k in 0 until count) {
+                sumG += exp(gBuf[k] - maxG)
+                sumZ += exp(zBuf[k] - maxZ)
+            }
+            val lseG = maxG + ln(sumG)
+            val lseZ = maxZ + ln(sumZ)
+            for (k in 0 until count) {
+                val a = all[idxBuf[k]]
+                val delta = beta * ((zBuf[k] - lseZ) - (gBuf[k] - lseG))
+                a.complScore += delta
+                a.isCompletion = a.complScore > a.fullScore
+                a.score = max(a.fullScore, a.complScore)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Quick check before triggering a cold neural forward pass for autocorrect/revision:
+     * - Protects unlisted valid words (names, slang, brands) and OOV literals from being overridden by in-vocab words.
+     * - Avoids cold Transformer prefills on unambiguous clean words with no competing hypothesis within 7.0 nats.
+     */
+    private fun shouldRerankFullWords(all: List<Agg>, kf: String, alreadyComputed: Boolean): Boolean {
+        var own: Agg? = null
+        var bestFull = Double.NEGATIVE_INFINITY
+        var bestKf: String? = null
+        for (i in all.indices) {
+            val a = all[i]
+            if (a.fullScore <= Double.NEGATIVE_INFINITY) continue
+            if (a.keyForm == kf && (own == null || a.fullScore > own.fullScore)) own = a
+            if (a.fullScore > bestFull) {
+                bestFull = a.fullScore
+                bestKf = a.keyForm
+            }
+        }
+        if (bestKf == null) return false
+        if (own != null) {
+            // Never score against an unlisted valid word (proper name/slang), short invalid shorthand, or neural OOV.
+            if (config.validityAware && !own.isListed && (own.isValid || kf.length <= config.shortInputLength)) return false
+            if (neuralIdOf(own) == NeuralReranker.UNK_ID) return false
+        } else if (kf.length <= config.shortInputLength) {
+            // Leave short unknown slang/abbreviations ("ikr") to pure channel + n-gram thresholds.
+            return false
+        }
+        if (alreadyComputed) return true
+        // When h is cold, only pay for Transformer encoding if another key form competes within 7.0 nats of bestFull.
+        val cutoff = bestFull - 7.0
+        for (i in all.indices) {
+            val a = all[i]
+            if (a.fullScore >= cutoff && a.keyForm != bestKf) return true
+        }
+        return false
+    }
+
+    private fun rerankFullWords(
+        h: FloatArray,
+        kf: String,
+        all: List<Agg>,
+        maxCands: Int,
+        beta: Double,
+        alpha: Double,
+        scratch: EngineScratch,
+    ): Boolean {
+        val r = shared.reranker ?: return false
+        var own: Agg? = null
+        var ownIdx = -1
+        for (i in all.indices) {
+            val a = all[i]
+            if (a.fullScore > Double.NEGATIVE_INFINITY && a.keyForm == kf && (own == null || a.fullScore > own.fullScore)) {
+                own = a
+                ownIdx = i
+            }
+        }
+        if (own != null) {
+            if (config.validityAware && !own.isListed && (own.isValid || kf.length <= config.shortInputLength)) return false
+            if (neuralIdOf(own) == NeuralReranker.UNK_ID) return false
+        } else if (kf.length <= config.shortInputLength) {
+            return false
+        }
+        scratch.ensureRerank(maxCands + 1)
+        val idxBuf = scratch.rerankIdx
+        val gBuf = scratch.rerankG
+        val zBuf = scratch.rerankZ
+        val invTemp = 1.0 / config.neuralTemperature.coerceAtLeast(1e-3)
+        var count = 0
+        var scanned = 0
+        var maxG = Double.NEGATIVE_INFINITY
+        var maxZ = Double.NEGATIVE_INFINITY
+        var ownPos = -1
+        for (i in all.indices) {
+            val a = all[i]
+            if (a.fullScore <= Double.NEGATIVE_INFINITY) continue
+            if (scanned >= maxCands) break
+            scanned++
+            val nid = neuralIdOf(a)
+            if (nid == NeuralReranker.UNK_ID) continue
+            val z = r.scoreCandidate(h, nid).toDouble() * invTemp
+            if (z.isNaN()) continue
+            val g = a.logPmix
+            if (i == ownIdx) ownPos = count
+            idxBuf[count] = i
+            gBuf[count] = g
+            zBuf[count] = z
+            if (g > maxG) maxG = g
+            if (z > maxZ) maxZ = z
+            count++
+        }
+        if (own != null && ownPos < 0) {
+            val nid = neuralIdOf(own)
+            val z = r.scoreCandidate(h, nid).toDouble() * invTemp
+            if (!z.isNaN()) {
+                val g = own.logPmix
+                ownPos = count
+                idxBuf[count] = ownIdx
+                gBuf[count] = g
+                zBuf[count] = z
+                if (g > maxG) maxG = g
+                if (z > maxZ) maxZ = z
+                count++
+            }
+        }
+        if (count < 2) return false
+        if (config.neuralCenteredMode) {
+            // Anchor delta at own's logit (for known listed literals) or maxZ (for unknown literals, delta <= 0)
+            // so unknown brands/slang are never pushed over tauUnknown while real-word/typo candidates rerank cleanly.
+            val anchor = if (ownPos >= 0) zBuf[ownPos] else maxZ
+            val minDelta = if (ownPos >= 0) -1.5 else -0.75
+            val maxDelta = if (ownPos >= 0) 1.0 else 0.0
+            for (k in 0 until count) {
+                val a = all[idxBuf[k]]
+                val delta = (beta * (zBuf[k] - anchor)).coerceIn(minDelta, maxDelta)
+                a.logPmix += delta
+                a.fullScore = a.logPmix - alpha * a.fullCost
+                a.isCompletion = a.complScore > a.fullScore
+                a.score = max(a.fullScore, a.complScore)
+            }
+        } else {
+            var sumG = 0.0
+            var sumZ = 0.0
+            for (k in 0 until count) {
+                sumG += exp(gBuf[k] - maxG)
+                sumZ += exp(zBuf[k] - maxZ)
+            }
+            val lseG = maxG + ln(sumG)
+            val lseZ = maxZ + ln(sumZ)
+            for (k in 0 until count) {
+                val a = all[idxBuf[k]]
+                val delta = beta * ((zBuf[k] - lseZ) - (gBuf[k] - lseG))
+                a.logPmix += delta
+                a.fullScore = a.logPmix - alpha * a.fullCost
+                a.isCompletion = a.complScore > a.fullScore
+                a.score = max(a.fullScore, a.complScore)
+            }
+        }
+        return true
     }
 
     private fun nextWord(
+        snap: ContextSnapshot,
         ctx: List<LangContext>,
         logWeights: DoubleArray,
         weightMap: Map<String, Double>,
         isBlocked: ((String) -> Boolean)?,
         contextBoost: ((String) -> Double)? = null,
+        scratch: EngineScratch = scratches.get(),
     ): SuggestResult {
-        val aggs = HashMap<String, Agg>(128)
-        for ((l, lang) in langs.withIndex()) {
+        val r = shared.reranker
+        val neuralBeta = if (snap.context.words.isEmpty() && snap.context.startsSentence) {
+            config.neuralBosWeight
+        } else {
+            config.neuralNextWordWeight
+        }
+        val fetchLimit = if (r != null && config.neuralEnabled && neuralBeta > 0.0) {
+            maxOf(config.nextWordCandidates, config.neuralNextWordCandidates)
+        } else {
+            config.nextWordCandidates
+        }
+        val aggs = HashMap<String, Agg>(maxOf(128, fetchLimit * 2))
+        for (l in langs.indices) {
+            val lang = langs[l]
             val c = ctx[l]
             // A context-free model would suggest the previous word again ("ik" after "ik").
             val skip = if (!lang.model.usesContext && c.prev1 >= 0 && c.prev1 != lang.model.bosId) c.prev1 else -1
-            val limit = config.nextWordCandidates + if (skip >= 0) 1 else 0
-            for (sw in lang.model.topNext(c.prev1, c.prev2, limit)) {
-                if (sw.id == skip) continue
-                val pos = lang.lexicon.positionOf(sw.id)
+            val limit = fetchLimit + if (skip >= 0) 1 else 0
+            scratch.ensureNext(limit)
+            val count = lang.model.topNextInto(c.prev1, c.prev2, limit, scratch.nextIds, scratch.nextScores)
+            val idsBuf = scratch.nextIds
+            val scoresBuf = scratch.nextScores
+            val lex = lang.lexicon
+            for (i in 0 until count) {
+                val id = idsBuf[i]
+                if (id == skip) continue
+                val pos = lex.positionOf(id)
                 if (pos < 0) continue
-                aggFor(aggs, lang.lexicon, l, sw.id, pos)
+                val agg = aggFor(aggs, lex, l, id, pos)
+                if (l == 0) agg.preLp0 = scoresBuf[i]
+                else if (l == 1) agg.preLp1 = scoresBuf[i]
             }
         }
-        val all = aggs.values.toMutableList()
-        for (a in all) {
-            scoreLm(a, ctx, logWeights)
+        val all = ArrayList<Agg>(aggs.size)
+        val terms = scratch.terms
+        for (a in aggs.values) {
+            scoreLm(a, ctx, logWeights, terms)
             if (contextBoost != null) a.logPmix += contextBoost(a.surface).coerceAtLeast(0.0)
             a.score = a.logPmix
+            all.add(a)
         }
         all.sortWith(compareByDescending<Agg> { it.score }.thenBy { it.surface })
+        if (r != null && config.neuralEnabled && neuralBeta > 0.0 && all.size >= 2) {
+            val h = neuralContextVector(snap, scratch)
+            if (h != null) {
+                val beta = neuralBeta
+                val maxCands = minOf(all.size, config.neuralNextWordCandidates.coerceAtLeast(2))
+                scratch.ensureRerank(maxCands)
+                val idxBuf = scratch.rerankIdx
+                val gBuf = scratch.rerankG
+                val zBuf = scratch.rerankZ
+                val invTemp = 1.0 / config.neuralTemperature.coerceAtLeast(1e-3)
+                var count = 0
+                var maxG = Double.NEGATIVE_INFINITY
+                var maxZ = Double.NEGATIVE_INFINITY
+                for (i in 0 until maxCands) {
+                    val a = all[i]
+                    val nid = neuralIdOf(a)
+                    if (nid == NeuralReranker.UNK_ID) continue
+                    val z = r.scoreCandidate(h, nid).toDouble() * invTemp
+                    if (z.isNaN()) continue
+                    val g = a.score
+                    idxBuf[count] = i
+                    gBuf[count] = g
+                    zBuf[count] = z
+                    if (g > maxG) maxG = g
+                    if (z > maxZ) maxZ = z
+                    count++
+                }
+                if (count >= 2) {
+                    if (config.neuralCenteredMode) {
+                        var sumZ = 0.0
+                        for (k in 0 until count) sumZ += zBuf[k]
+                        val meanZ = sumZ / count
+                        for (k in 0 until count) {
+                            val a = all[idxBuf[k]]
+                            a.score += beta * (zBuf[k] - meanZ)
+                        }
+                    } else {
+                        var sumG = 0.0
+                        var sumZ = 0.0
+                        for (k in 0 until count) {
+                            sumG += exp(gBuf[k] - maxG)
+                            sumZ += exp(zBuf[k] - maxZ)
+                        }
+                        val lseG = maxG + ln(sumG)
+                        val lseZ = maxZ + ln(sumZ)
+                        for (k in 0 until count) {
+                            val a = all[idxBuf[k]]
+                            a.score += beta * ((zBuf[k] - lseZ) - (gBuf[k] - lseG))
+                        }
+                    }
+                    all.sortWith(compareByDescending<Agg> { it.score }.thenBy { it.surface })
+                }
+            }
+        }
         val mx = all.firstOrNull()?.score ?: 0.0
         val lse = mx + ln(all.sumOf { exp(it.score - mx) }.coerceAtLeast(Double.MIN_VALUE))
         val dropInvalid = config.dropInvalidSuggestions
@@ -1197,6 +2101,7 @@ class PredictionEngine private constructor(
 
     companion object {
         private const val INF = 1e9f
+        private const val UNCOMPUTED_ID = -2
 
         private val NO_SUCCESSORS = IntArray(0) to IntArray(0)
 
@@ -1215,9 +2120,10 @@ class PredictionEngine private constructor(
             spatial: SpatialModel = SpatialModel.qwerty(),
             config: EngineConfig = EngineConfig(),
             personalOverlay: PersonalOverlay? = null,
+            reranker: NeuralReranker? = null,
         ): PredictionEngine {
             require(lexicons.isNotEmpty()) { "PredictionEngine needs at least one language model" }
-            return PredictionEngine(Languages(lexicons.map { Lang(it.model, it) }), spatial, config, personalOverlay)
+            return PredictionEngine(Languages(lexicons.map { Lang(it.model, it) }, reranker), spatial, config, personalOverlay)
         }
 
         private fun logAdd(a: Double, b: Double): Double {

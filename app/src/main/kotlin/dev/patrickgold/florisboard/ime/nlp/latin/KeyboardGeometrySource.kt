@@ -29,8 +29,29 @@ object KeyboardGeometrySource {
     @Volatile
     private var keys: List<TextKey> = emptyList()
 
-    /** Signature of the keys and the geometry measured from them. */
-    private class Cached(val signature: Long, val measured: KeyGeometry.Measured)
+    /** Cached geometry keyed by the [keys] list identity plus an O(1) bounds check on two sentinel letter keys. */
+    private class Cached(
+        val keys: List<TextKey>,
+        val firstLetterKey: TextKey,
+        val firstLeft: Float,
+        val firstTop: Float,
+        val firstRight: Float,
+        val firstBottom: Float,
+        val lastLetterKey: TextKey,
+        val lastLeft: Float,
+        val lastTop: Float,
+        val lastRight: Float,
+        val lastBottom: Float,
+        val measured: KeyGeometry.Measured,
+    ) {
+        fun matches(snapshot: List<TextKey>): Boolean {
+            if (keys !== snapshot) return false
+            val fb = firstLetterKey.visibleBounds
+            if (fb.left != firstLeft || fb.top != firstTop || fb.right != firstRight || fb.bottom != firstBottom) return false
+            val lb = lastLetterKey.visibleBounds
+            return lb.left == lastLeft && lb.top == lastTop && lb.right == lastRight && lb.bottom == lastBottom
+        }
+    }
 
     @Volatile
     private var cached: Cached? = null
@@ -42,6 +63,12 @@ object KeyboardGeometrySource {
         // Taps recorded on the previous layout are in other coordinates.
         TapTrail.clear()
         keys = characterKeys
+        cached = null
+    }
+
+    /** Clears the cached geometry after the active keys are re-laid out in place (resize, split, rotation). */
+    fun invalidate() {
+        cached = null
     }
 
     fun current(): KeyGeometry? = measured()?.geometry
@@ -49,9 +76,10 @@ object KeyboardGeometrySource {
     private fun measured(): KeyGeometry.Measured? {
         val snapshot = keys
         if (snapshot.isEmpty()) return null
-        val signature = signatureOf(snapshot)
-        cached?.let { if (it.signature == signature) return it.measured }
+        cached?.let { if (it.matches(snapshot)) return it.measured }
         val centers = HashMap<Char, Pair<Float, Float>>()
+        var firstLetterKey: TextKey? = null
+        var lastLetterKey: TextKey? = null
         for (key in snapshot) {
             // The evaluated data: letter keys behind a case or shift selector have no code of their own.
             val code = key.computedData.code
@@ -62,9 +90,30 @@ object KeyboardGeometrySource {
             if (width <= 0f || height <= 0f) continue
             val ch = Character.toChars(code).singleOrNull()?.lowercaseChar() ?: continue
             centers[ch] = (bounds.left + width / 2f) to (bounds.top + height / 2f)
+            if (firstLetterKey == null) firstLetterKey = key
+            lastLetterKey = key
         }
         val measured = KeyGeometry.fromPixels(centers) ?: return null
-        cached = Cached(signature, measured)
+        val first = firstLetterKey
+        val last = lastLetterKey
+        if (first != null && last != null) {
+            val fb = first.visibleBounds
+            val lb = last.visibleBounds
+            cached = Cached(
+                keys = snapshot,
+                firstLetterKey = first,
+                firstLeft = fb.left,
+                firstTop = fb.top,
+                firstRight = fb.right,
+                firstBottom = fb.bottom,
+                lastLetterKey = last,
+                lastLeft = lb.left,
+                lastTop = lb.top,
+                lastRight = lb.right,
+                lastBottom = lb.bottom,
+                measured = measured,
+            )
+        }
         return measured
     }
 
@@ -82,15 +131,5 @@ object KeyboardGeometrySource {
             if (a[i] !== b[i]) return false
         }
         return true
-    }
-
-    private fun signatureOf(keys: List<TextKey>): Long {
-        var signature = System.identityHashCode(keys).toLong()
-        for (key in keys) {
-            val bounds = key.visibleBounds
-            signature = signature * 31 + (bounds.left * 7 + bounds.top * 13 + bounds.right * 17 + bounds.bottom).toLong()
-            signature = signature * 31 + Character.toLowerCase(key.computedData.code)
-        }
-        return signature
     }
 }

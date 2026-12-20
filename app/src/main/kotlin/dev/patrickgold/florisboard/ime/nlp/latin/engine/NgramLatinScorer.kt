@@ -170,7 +170,7 @@ internal class NgramLatinScorer(
         val isBlocked = blockedPredicate(request.blockedWords)
         val timesTyped = hooks.timesTyped(mainInput)
         val literalBonus = learnedWordBonus(timesTyped) +
-            nameBonus(rawInput, request.textBeforeSelection) +
+            nameBonus(rawInput, request.textBeforeSelection, request.textStartsAtFieldStart) +
             (if (!protectsShorthand && ChatShorthand.contains(mainInput)) shorthandKeepBonus else 0.0)
 
         // The user's own word pairs: when the hook provides all continuations for the previous word upfront,
@@ -194,19 +194,32 @@ internal class NgramLatinScorer(
             contextBoost = singlePassBoost,
             literalBonus = literalBonus,
         )
-        if (previous != null && precomputedContinuations == null) {
-            val boosts = HashMap<String, Double>()
-            val words = LinkedHashSet<String>()
-            result.candidates.forEach { words.add(it.word) }
-            result.autocorrect?.let { words.add(it.word) }
-            for (word in words) {
+        if (previous != null && precomputedContinuations == null && hooks.hasPersonalContinuationsAfter(previous)) {
+            var boosts: HashMap<String, Double>? = null
+            var checkedAutocorrect = false
+            val autocorrectWord = result.autocorrect?.word
+            for (candidate in result.candidates) {
+                val word = candidate.word
+                if (word == autocorrectWord) checkedAutocorrect = true
+                if (boosts != null && word in boosts) continue
                 val continuation = hooks.personalContinuationScore(previous, word)
-                if (continuation > 0.0) boosts[word] = ln(1.0 + PersonalContinuationWeight * continuation)
+                if (continuation > 0.0) {
+                    val map = boosts ?: HashMap<String, Double>().also { boosts = it }
+                    map[word] = ln(1.0 + PersonalContinuationWeight * continuation)
+                }
             }
-            if (boosts.isNotEmpty()) {
+            if (autocorrectWord != null && !checkedAutocorrect) {
+                val continuation = hooks.personalContinuationScore(previous, autocorrectWord)
+                if (continuation > 0.0) {
+                    val map = boosts ?: HashMap<String, Double>().also { boosts = it }
+                    map[autocorrectWord] = ln(1.0 + PersonalContinuationWeight * continuation)
+                }
+            }
+            val nonEmptyBoosts = boosts
+            if (nonEmptyBoosts != null) {
                 result = engine.suggest(
                     context, rawInput, touches, isProtected, isBlocked,
-                    contextBoost = { word -> boosts[word] ?: 0.0 },
+                    contextBoost = { word -> nonEmptyBoosts[word] ?: 0.0 },
                     literalBonus = literalBonus,
                 )
             }
@@ -231,8 +244,18 @@ internal class NgramLatinScorer(
             // A split main would auto-commit wins over the engine's reading. Restricting that to engine readings that
             // drop letters fixed one dev word ("yoube" as "you be" instead of "youve") but cost #17's run-together
             // sets 5.5 (EN) and 7.4 (NL) points of right splits, so the split keeps priority.
-            splitScorer.score(request, hooks).firstOrNull()?.takeIf { ' ' in it.word }
-                ?.takeIf { it.isAutoCommit || result.autocorrect == null }
+            splitScorer.scoreSplitsOnly(request, hooks) {
+                buildList(result.candidates.size + 1) {
+                    for (candidate in result.candidates) {
+                        if (candidate.kind != CandidateKind.COMPLETION && candidate.word != mainInput) {
+                            add(candidate.word)
+                        }
+                    }
+                    result.autocorrect?.let { ac ->
+                        if (ac.kind != CandidateKind.COMPLETION && ac.word != mainInput) add(ac.word)
+                    }
+                }
+            }?.takeIf { it.isAutoCommit || result.autocorrect == null }
         } else {
             null
         }
@@ -330,12 +353,25 @@ internal class NgramLatinScorer(
      * Main's name signal (FR-06), as in the noisy-channel scorer: a capitalized word in mid-sentence is probably a
      * name, an all-caps word an acronym, so keeping either as typed gets [CapitalizedLiteralBonus] nats.
      */
-    private fun nameBonus(rawInput: String, textBeforeSelection: String): Double {
+    internal fun nameBonus(
+        rawInput: String,
+        textBeforeSelection: String,
+        textStartsAtFieldStart: Boolean = true,
+    ): Double {
         val letters = rawInput.filter { it.isLetter() }
         if (letters.length >= 2 && letters.all { it.isUpperCase() }) return AllCapsLiteralBonus
         if (rawInput.firstOrNull()?.isUpperCase() != true) return 0.0
-        val before = textBeforeSelection.removeSuffix(rawInput).trimEnd()
-        val isSentenceStart = before.isEmpty() || before.last() in ".!?\n"
+        val before = PredictionContextMapper.contextText(textBeforeSelection, rawInput)
+            .trimEnd { it.isWhitespace() && it !in "\n\r\u2028\u2029" }
+        val isSentenceStart = if (before.isEmpty()) {
+            textStartsAtFieldStart
+        } else {
+            when (before.last()) {
+                '!', '?', '\n', '\r', '\u2028', '\u2029' -> true
+                '.' -> before.length < 2 || before[before.length - 2] != '.'
+                else -> false
+            }
+        }
         return if (isSentenceStart) 0.0 else CapitalizedLiteralBonus
     }
 

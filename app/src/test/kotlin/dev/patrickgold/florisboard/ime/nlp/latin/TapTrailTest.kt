@@ -63,4 +63,38 @@ class TapTrailTest : FunSpec({
         TapTrail.tapsFor("a".repeat(48)).shouldNotBeNull()
         TapTrail.tapsFor("a".repeat(49)).shouldBeNull()
     }
+
+    test("non-word digits and symbols inside a word clear the trail to prevent tap concatenation") {
+        type("ab")
+        TapTrail.record('1'.code, 0f, 0f)
+        TapTrail.tapsFor("ab").shouldBeNull()
+        type("cd")
+        TapTrail.tapsFor("cd").shouldNotBeNull().size shouldBe 2
+        TapTrail.tapsFor("abcd").shouldBeNull()
+
+        TapTrail.record('@'.code, 0f, 0f)
+        TapTrail.tapsFor("cd").shouldBeNull()
+    }
+
+    test("removeLastIfMatches pops only a matching word character and clears on non-word or desynced deletes") {
+        type("thw")
+        TapTrail.removeLastIfMatches('w')
+        type("e")
+        TapTrail.tapsFor("the").shouldNotBeNull().size shouldBe 3
+
+        // Deleting a space or digit must not pop a letter tap from the trail; stale trail is cleared.
+        type("hello")
+        TapTrail.removeLastIfMatches(' ')
+        TapTrail.tapsFor("hell").shouldBeNull()
+        TapTrail.tapsFor("hello").shouldBeNull()
+
+        type("hello")
+        TapTrail.removeLastIfMatches('1')
+        TapTrail.tapsFor("hell").shouldBeNull()
+
+        // Deleting a mismatched character (e.g. after cursor jump) clears stale trail.
+        type("hello")
+        TapTrail.removeLastIfMatches('x')
+        TapTrail.tapsFor("hell").shouldBeNull()
+    }
 })

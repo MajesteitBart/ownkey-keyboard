@@ -117,6 +117,29 @@ class NgramModel private constructor(
     private val entryMask = if (entryBytes >= 4) -1 else (1 shl (8 * entryBytes)) - 1
     /** Entries at or below this offset can be read with one 4-byte get; later ones are read byte by byte. */
     private val lastIntOffset = buf.limit() - 4
+    /**
+     * Compact 1-letter and 2-letter ASCII prefix range index over sorted vocabulary ids `1 until vocabularySize`:
+     * `asciiBucket1[c]` = first id with folded key >= `('a' + c)` (`c = 26` is `'z' + 1`).
+     * `asciiBucket2[c0 * 27 + c1]` = first id with folded key >= `[c0, 'a' + c1]` (`c1 = 26` is `'z' + 1`).
+     * Shrinks binary search in [wordId] and [prefixRange] from ~250k words to ~350 words (~3 KB heap).
+     */
+    private val asciiBucket1 = IntArray(27)
+    private val asciiBucket2 = IntArray(26 * 27)
+
+    init {
+        for (c0 in 0..26) {
+            asciiBucket1[c0] = lowerBoundAscii1(('a'.code + c0).toByte())
+        }
+        for (c0 in 0 until 26) {
+            val lo = asciiBucket1[c0]
+            val hi = asciiBucket1[c0 + 1]
+            val b0 = ('a'.code + c0).toByte()
+            val row = c0 * 27
+            for (c1 in 0..26) {
+                asciiBucket2[row + c1] = lowerBoundAscii2(lo, hi, b0, ('a'.code + c1).toByte())
+            }
+        }
+    }
 
     /** Size of the model file in bytes (the part of the buffer this model reads). */
     val fileBytes: Int get() = buf.limit()
@@ -136,7 +159,8 @@ class NgramModel private constructor(
         get() {
             val ints = vocabOffsets.size + foldRank.size + foldOffsets.size + foldWordTable.size + otherFormIds.size +
                 otherFormOffsets.size +
-                unigramTop.size + bigramStart.size + trigramContextStart.size + trigramEntrySample.size
+                unigramTop.size + bigramStart.size + trigramContextStart.size + trigramEntrySample.size +
+                asciiBucket1.size + asciiBucket2.size
             val floats = blockMax.size + bigramCodebook.size + trigramCodebook.size + bigramBackoffCodebook.size +
                 trigramBackoffCodebook.size
             return 4L * ints + 4L * floats + 8L * foldBits.size + 2L * metadataJson.length
@@ -155,12 +179,83 @@ class NgramModel private constructor(
      * `"<s>"` returns [BOS_ID].
      */
     fun wordId(word: String): Int {
-        if (word.isEmpty()) return UNKNOWN_ID
-        if (word == BOS_TOKEN) return BOS_ID
+        val len = word.length
+        if (len == 0) return UNKNOWN_ID
+        if (len == 3 && word == BOS_TOKEN) return BOS_ID
+        if (isPlainAsciiNoApostrophe(word)) {
+            var lo: Int
+            var hi: Int
+            val c0 = word[0]
+            if (c0 in 'a'..'z') {
+                val i0 = c0 - 'a'
+                if (len >= 2) {
+                    val c1 = word[1]
+                    if (c1 in 'a'..'z') {
+                        val idx = i0 * 27 + (c1 - 'a')
+                        lo = asciiBucket2[idx]
+                        hi = asciiBucket2[idx + 1]
+                    } else {
+                        lo = asciiBucket1[i0]
+                        hi = asciiBucket1[i0 + 1]
+                    }
+                } else {
+                    lo = asciiBucket1[i0]
+                    hi = asciiBucket1[i0 + 1]
+                }
+            } else {
+                lo = 1
+                hi = vocabularySize
+            }
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                val fi = foldIndex(mid)
+                val off: Int
+                val flen: Int
+                if (fi >= 0) {
+                    off = foldOffsets[fi]
+                    flen = foldOffsets[fi + 1] - off
+                } else {
+                    off = vocabOffsets[mid]
+                    flen = vocabOffsets[mid + 1] - off
+                }
+                var cmp = compareBytesAscii(off, flen, word)
+                if (cmp == 0) {
+                    if (fi < 0) return mid
+                    val voff = vocabOffsets[mid]
+                    cmp = compareBytesAscii(voff, vocabOffsets[mid + 1] - voff, word)
+                }
+                when {
+                    cmp < 0 -> lo = mid + 1
+                    cmp > 0 -> hi = mid
+                    else -> return mid
+                }
+            }
+            return UNKNOWN_ID
+        }
         val wordUtf8 = word.toByteArray(Charsets.UTF_8)
         val foldUtf8 = fold(word).toByteArray(Charsets.UTF_8)
         var lo = 1
         var hi = vocabularySize
+        if (foldUtf8.isNotEmpty()) {
+            val b0 = foldUtf8[0].toInt() and 0xFF
+            if (b0 in 'a'.code..'z'.code) {
+                val i0 = b0 - 'a'.code
+                if (foldUtf8.size >= 2) {
+                    val b1 = foldUtf8[1].toInt() and 0xFF
+                    if (b1 in 'a'.code..'z'.code) {
+                        val idx = i0 * 27 + (b1 - 'a'.code)
+                        lo = asciiBucket2[idx]
+                        hi = asciiBucket2[idx + 1]
+                    } else {
+                        lo = asciiBucket1[i0]
+                        hi = asciiBucket1[i0 + 1]
+                    }
+                } else {
+                    lo = asciiBucket1[i0]
+                    hi = asciiBucket1[i0 + 1]
+                }
+            }
+        }
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
             var cmp = compareFolded(mid, foldUtf8, truncate = false)
@@ -222,6 +317,9 @@ class NgramModel private constructor(
     /** True when the word is mostly written with capitals mid-sentence (names like "Amsterdam", "iPhone", "FBI"). */
     fun isCapitalized(id: Int): Boolean = id in 0 until vocabularySize && caseFlag(id) != 0
 
+    /** True when the word's dominant written form is all-uppercase (acronyms like "FBI", "LMG", "IGT"). */
+    fun isAllCaps(id: Int): Boolean = id in 0 until vocabularySize && caseFlag(id) == CASE_UPPER
+
     /** The dominant written form of the word, for example "Amsterdam", "iPhone", "FBI", "I'm"; else [word]. */
     fun casedForm(id: Int): String {
         val w = word(id)
@@ -245,15 +343,38 @@ class NgramModel private constructor(
      * returns all word ids (excluding [BOS_ID]).
      */
     fun prefixRange(prefix: String): IntRange {
-        val p = fold(normalizeToken(prefix)).toByteArray(Charsets.UTF_8)
+        val norm = normalizeToken(prefix)
+        val folded = fold(norm)
+        if (folded.isEmpty()) return 1 until vocabularySize
+        val p = folded.toByteArray(Charsets.UTF_8)
         var lo = 1
         var hi = vocabularySize
+        val b0 = p[0].toInt() and 0xFF
+        if (b0 in 'a'.code..'z'.code) {
+            val i0 = b0 - 'a'.code
+            if (p.size >= 2) {
+                val b1 = p[1].toInt() and 0xFF
+                if (b1 in 'a'.code..'z'.code) {
+                    val idx = i0 * 27 + (b1 - 'a'.code)
+                    lo = asciiBucket2[idx]
+                    hi = asciiBucket2[idx + 1]
+                } else {
+                    lo = asciiBucket1[i0]
+                    hi = asciiBucket1[i0 + 1]
+                }
+            } else {
+                lo = asciiBucket1[i0]
+                hi = asciiBucket1[i0 + 1]
+                if (p.size == 1) return lo until hi
+            }
+        }
+        val bucketHi = hi
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
             if (compareFolded(mid, p, truncate = false) < 0) lo = mid + 1 else hi = mid
         }
         val start = lo
-        hi = vocabularySize
+        hi = bucketHi
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
             if (compareFolded(mid, p, truncate = true) <= 0) lo = mid + 1 else hi = mid
@@ -270,31 +391,120 @@ class NgramModel private constructor(
      * Log probability of [wordId] after the context (`prev2Id`, `prev1Id`), with backoff from trigram to bigram to
      * unigram. Negative infinity for [BOS_ID], [UNKNOWN_ID] or an invalid id.
      *
-     * The engine scores many words in one context, and a frequent context has thousands of successors in the file,
-     * which a lookup would scan linearly. So when the same context comes twice in a row on one thread and its lists
-     * hold at least [CONTEXT_TABLE_MIN_ENTRIES] entries, they are hashed once into a per-thread table ([ContextTable])
-     * that answers the following calls in constant time with exactly the same values.
+     * Uses a small per-thread LRU of hashed contexts ([ContextCache]). One-shot contexts (such as language-evidence
+     * queries or revision probes) scan directly without evicting hot multi-query contexts; once a context is queried
+     * twice and has at least [CONTEXT_TABLE_MIN_ENTRIES] entries, its trigram and bigram lists are hashed into a cache
+     * slot for constant-time lookups with bit-identical results.
      */
     fun logProb(wordId: Int, prev1Id: Int = UNKNOWN_ID, prev2Id: Int = UNKNOWN_ID): Float {
         if (wordId <= 0 || wordId >= vocabularySize) return Float.NEGATIVE_INFINITY
-        val t = contextTables.get()
-        if (t.prev1 != prev1Id || t.prev2 != prev2Id) {
-            t.prev1 = prev1Id
-            t.prev2 = prev2Id
-            t.state = ContextTable.FIRST
-        } else if (t.state == ContextTable.FIRST) {
-            t.state = if (buildContextTable(t, prev1Id, prev2Id)) ContextTable.HASHED else ContextTable.SCAN
+        val cache = contextCaches.get()
+        var acc = 0f
+        if (prev1Id > 0 && prev1Id < vocabularySize && prev2Id >= 0 && prev2Id < vocabularySize) {
+            val tSlots = cache.triSlots
+            var tHit: TrigramTable? = null
+            for (s in 0 until TRI_CACHE_SLOTS) {
+                val t = tSlots[s]
+                if (t.prev1 == prev1Id && t.prev2 == prev2Id) {
+                    t.lastUsed = ++cache.triClock
+                    tHit = t
+                    break
+                }
+            }
+            if (tHit == null) {
+                if (cache.pendingTriP1 == prev1Id && cache.pendingTriP2 == prev2Id) {
+                    var victim = tSlots[0]
+                    for (s in 1 until TRI_CACHE_SLOTS) {
+                        if (tSlots[s].lastUsed < victim.lastUsed) victim = tSlots[s]
+                    }
+                    victim.prev1 = prev1Id
+                    victim.prev2 = prev2Id
+                    victim.lastUsed = ++cache.triClock
+                    buildTrigramTable(victim, prev1Id, prev2Id)
+                    cache.pendingTriP1 = Int.MIN_VALUE
+                    cache.pendingTriP2 = Int.MIN_VALUE
+                    tHit = victim
+                } else {
+                    cache.pendingTriP1 = prev1Id
+                    cache.pendingTriP2 = prev2Id
+                    val ctx = trigramContext(prev1Id, prev2Id)
+                    if (ctx >= 0) {
+                        val start = trigramEntryStart(ctx)
+                        val code = findEntry(trigramEntriesBase, start, start + trigramLength(ctx), wordId)
+                        if (code >= 0) return trigramCodebook[code]
+                        acc = trigramBackoff(ctx)
+                    }
+                }
+            }
+            if (tHit != null) {
+                when (tHit.state) {
+                    TrigramTable.ABSENT -> {}
+                    TrigramTable.SCAN -> {
+                        val code = findEntry(trigramEntriesBase, tHit.start, tHit.end, wordId)
+                        if (code >= 0) return trigramCodebook[code]
+                        acc = tHit.bow
+                    }
+                    else -> {
+                        val ids = tHit.ids
+                        val mask = tHit.mask
+                        var i = mixId(wordId) and mask
+                        while (true) {
+                            val k = ids[i]
+                            if (k == wordId) return tHit.values[i]
+                            if (k < 0) break
+                            i = (i + 1) and mask
+                        }
+                        acc = tHit.bow
+                    }
+                }
+            }
         }
-        if (t.state != ContextTable.HASHED) return scanLogProb(wordId, prev1Id, prev2Id)
-        val ids = t.ids
-        val mask = t.mask
-        var i = mixId(wordId) and mask
-        while (true) {
-            val k = ids[i]
-            if (k == wordId) return t.values[i]
-            if (k < 0) return t.missOffset + unigram(wordId)
-            i = (i + 1) and mask
+        if (prev1Id in 0 until vocabularySize) {
+            val bSlots = cache.biSlots
+            var bHit: BigramTable? = null
+            for (s in 0 until BI_CACHE_SLOTS) {
+                val b = bSlots[s]
+                if (b.prev1 == prev1Id) {
+                    b.lastUsed = ++cache.biClock
+                    bHit = b
+                    break
+                }
+            }
+            if (bHit == null) {
+                if (cache.pendingBiP1 == prev1Id) {
+                    var victim = bSlots[0]
+                    for (s in 1 until BI_CACHE_SLOTS) {
+                        if (bSlots[s].lastUsed < victim.lastUsed) victim = bSlots[s]
+                    }
+                    victim.prev1 = prev1Id
+                    victim.lastUsed = ++cache.biClock
+                    buildBigramTable(victim, prev1Id)
+                    cache.pendingBiP1 = Int.MIN_VALUE
+                    bHit = victim
+                } else {
+                    cache.pendingBiP1 = prev1Id
+                    val code = findEntry(bigramEntriesBase, bigramStart[prev1Id], bigramStart[prev1Id + 1], wordId)
+                    if (code >= 0) return acc + bigramCodebook[code]
+                    return (acc + bigramBackoff(prev1Id)) + unigram(wordId)
+                }
+            }
+            if (bHit.state == BigramTable.HASHED) {
+                val ids = bHit.ids
+                val mask = bHit.mask
+                var i = mixId(wordId) and mask
+                while (true) {
+                    val k = ids[i]
+                    if (k == wordId) return acc + bHit.values[i]
+                    if (k < 0) return (acc + bHit.bow) + unigram(wordId)
+                    i = (i + 1) and mask
+                }
+            } else {
+                val code = findEntry(bigramEntriesBase, bHit.start, bHit.end, wordId)
+                if (code >= 0) return acc + bigramCodebook[code]
+                return (acc + bHit.bow) + unigram(wordId)
+            }
         }
+        return acc + unigram(wordId)
     }
 
     /** [logProb] by scanning the context's n-gram lists (the format's lookup, see tools/lm/FORMAT.md). */
@@ -324,14 +534,39 @@ class NgramModel private constructor(
      */
     fun topNext(prev1Id: Int, prev2Id: Int = UNKNOWN_ID, limit: Int = 3): List<NgramCandidate> {
         if (limit <= 0) return emptyList()
-        val acc = Collector(limit)
+        val acc = collectors.get()
+        fillTopNext(prev1Id, prev2Id, limit, acc)
+        return acc.top(limit)
+    }
+
+    /**
+     * Primitive overload of [topNext]: writes up to [limit] word ids into [outIds] and their log probabilities into
+     * [outScores], returning the number written. Avoids allocating [NgramCandidate] objects and lists.
+     */
+    fun topNextInto(prev1Id: Int, prev2Id: Int = UNKNOWN_ID, limit: Int, outIds: IntArray, outScores: DoubleArray): Int {
+        val cap = minOf(limit, outIds.size, outScores.size)
+        if (cap <= 0) return 0
+        val acc = collectors.get()
+        fillTopNext(prev1Id, prev2Id, cap, acc)
+        return acc.topInto(cap, outIds, outScores)
+    }
+
+    private fun fillTopNext(prev1Id: Int, prev2Id: Int, limit: Int, acc: Collector) {
+        acc.reset(limit)
+        val cached = findHashedBigram(prev1Id)
         val ctx = trigramContext(prev1Id, prev2Id)
         var bow3 = 0f
         if (ctx >= 0) {
             val start = trigramEntryStart(ctx)
             val end = start + trigramLength(ctx)
             var p = trigramEntriesBase + start * entryBytes
-            for (i in start until end) {
+            val fastEnd = if (end > start && trigramEntriesBase + (end - 1) * entryBytes <= lastIntOffset) end else start
+            for (i in start until fastEnd) {
+                val e = buf.getInt(p) and entryMask
+                p += entryBytes
+                acc.addIfAbsent(e and idMask, trigramCodebook[e ushr idBits])
+            }
+            for (i in fastEnd until end) {
                 val e = entryAt(p)
                 p += entryBytes
                 acc.addIfAbsent(e and idMask, trigramCodebook[e ushr idBits])
@@ -339,16 +574,19 @@ class NgramModel private constructor(
             bow3 = trigramBackoff(ctx)
         }
         var bow2 = 0f
-        // Bigram ids past the first [limit] new ones: they cannot enter the top (the list is sorted by probability),
-        // but they must not get a unigram-backoff score either.
         var skipped: IdSet? = null
+        var skipUnigrams = false
         if (prev1Id in 0 until vocabularySize) {
+            bow2 = bigramBackoff(prev1Id)
+            val off = bow3 + bow2
+            val maxUni = if (unigramTop.isNotEmpty()) off + unigram(unigramTop[0]) else Float.NEGATIVE_INFINITY
             var n = 0
             var lastScore = Float.NaN
-            var p = bigramEntriesBase + bigramStart[prev1Id] * entryBytes
             val start = bigramStart[prev1Id]
             val end = bigramStart[prev1Id + 1]
-            for (i in start until end) {
+            var p = bigramEntriesBase + start * entryBytes
+            var i = start
+            while (i < end) {
                 val e = entryAt(p)
                 p += entryBytes
                 val score = bow3 + bigramCodebook[e ushr idBits]
@@ -358,22 +596,88 @@ class NgramModel private constructor(
                         n++
                         lastScore = score
                     }
+                    i++
                 } else {
-                    val set = skipped ?: idSets.get().also { it.reset(end - i) }
+                    // No further bigram can enter top-[limit] (list is sorted descending).
+                    if (cached != null) break
+                    // If the highest possible unigram-backoff score cannot beat the limit-th entry already in acc,
+                    // neither remaining bigrams nor unigramTop can affect the answer.
+                    if (maxUni < lastScore || maxUni < acc.kthScore(limit)) {
+                        skipUnigrams = true
+                        break
+                    }
+                    val kth = acc.kthScore(limit)
+                    // Only unigramTop entries with off + unigram(id) >= kth can possibly enter top-[limit].
+                    var uLim = 0
+                    val uLen = unigramTop.size
+                    while (uLim < uLen && off + unigram(unigramTop[uLim]) >= kth) uLim++
+                    if (uLim == 0) {
+                        skipUnigrams = true
+                        break
+                    }
+                    // Build a 64-bit bloom filter over the uLim eligible unigram ids so scanning remaining bigrams
+                    // does zero hash-table writes for irrelevant ids.
+                    var bloom = 0L
+                    val elig = eligibleSets.get()
+                    elig.reset(uLim)
+                    var remainingElig = 0
+                    for (u in 0 until uLim) {
+                        val uid = unigramTop[u]
+                        if (acc.contains(uid)) continue
+                        if (elig.add(uid)) {
+                            bloom = bloom or (1L shl (mixId(uid) and 63))
+                            remainingElig++
+                        }
+                    }
+                    if (remainingElig == 0) {
+                        skipUnigrams = true
+                        break
+                    }
+                    val set = idSets.get()
+                    set.reset(remainingElig)
                     skipped = set
-                    set.add(e and idMask)
+                    // Check the current entry e first, then scan the rest of the bigram list.
+                    val firstId = e and idMask
+                    if ((bloom and (1L shl (mixId(firstId) and 63))) != 0L && elig.contains(firstId)) {
+                        if (set.add(firstId) && --remainingElig == 0) break
+                    }
+                    i++
+                    val fastEnd = if (end > i && bigramEntriesBase + (end - 1) * entryBytes <= lastIntOffset) end else i
+                    while (i < fastEnd) {
+                        val be = buf.getInt(p) and entryMask
+                        p += entryBytes
+                        val bid = be and idMask
+                        if ((bloom and (1L shl (mixId(bid) and 63))) != 0L && elig.contains(bid)) {
+                            if (set.add(bid) && --remainingElig == 0) break
+                        }
+                        i++
+                    }
+                    while (i < end && remainingElig > 0) {
+                        val be = entryAt(p)
+                        p += entryBytes
+                        val bid = be and idMask
+                        if ((bloom and (1L shl (mixId(bid) and 63))) != 0L && elig.contains(bid)) {
+                            if (set.add(bid) && --remainingElig == 0) break
+                        }
+                        i++
+                    }
+                    break
                 }
             }
-            bow2 = bigramBackoff(prev1Id)
         }
-        val off = bow3 + bow2
-        var n = 0
-        for (id in unigramTop) {
-            if (n >= limit) break
-            if (skipped != null && skipped.contains(id)) continue
-            if (acc.addIfAbsent(id, off + unigram(id))) n++
+        if (!skipUnigrams) {
+            val off = bow3 + bow2
+            var n = 0
+            for (id in unigramTop) {
+                if (n >= limit) break
+                if (cached != null) {
+                    if (cached.contains(id)) continue
+                } else if (skipped != null && skipped.contains(id)) {
+                    continue
+                }
+                if (acc.addIfAbsent(id, off + unigram(id))) n++
+            }
         }
-        return acc.top(limit)
     }
 
     /**
@@ -382,19 +686,51 @@ class NgramModel private constructor(
      */
     fun topCompletions(prefix: String, prev1Id: Int, prev2Id: Int = UNKNOWN_ID, limit: Int = 3): List<NgramCandidate> {
         if (limit <= 0) return emptyList()
+        val acc = collectors.get()
+        if (!fillTopCompletions(prefix, prev1Id, prev2Id, limit, acc)) return emptyList()
+        return acc.top(limit)
+    }
+
+    /** Primitive zero-allocation overload of [topCompletions]. */
+    fun topCompletionsInto(
+        prefix: String,
+        prev1Id: Int,
+        prev2Id: Int = UNKNOWN_ID,
+        limit: Int,
+        outIds: IntArray,
+        outScores: DoubleArray,
+    ): Int {
+        val cap = minOf(limit, outIds.size, outScores.size)
+        if (cap <= 0) return 0
+        val acc = collectors.get()
+        if (!fillTopCompletions(prefix, prev1Id, prev2Id, cap, acc)) return 0
+        return acc.topInto(cap, outIds, outScores)
+    }
+
+    private fun fillTopCompletions(prefix: String, prev1Id: Int, prev2Id: Int, limit: Int, acc: Collector): Boolean {
         val range = prefixRange(prefix)
-        if (range.first == 1 && range.last == vocabularySize - 1) return topNext(prev1Id, prev2Id, limit)
-        if (range.isEmpty()) return emptyList()
+        if (range.first == 1 && range.last == vocabularySize - 1) {
+            fillTopNext(prev1Id, prev2Id, limit, acc)
+            return true
+        }
+        if (range.isEmpty()) return false
         val lo = range.first
         val hi = range.last + 1
-        val acc = Collector(limit)
+        acc.reset(limit)
         val ctx = trigramContext(prev1Id, prev2Id)
         var bow3 = 0f
         if (ctx >= 0) {
             val start = trigramEntryStart(ctx)
             val end = start + trigramLength(ctx)
             var p = trigramEntriesBase + start * entryBytes
-            for (i in start until end) {
+            val fastEnd = if (end > start && trigramEntriesBase + (end - 1) * entryBytes <= lastIntOffset) end else start
+            for (i in start until fastEnd) {
+                val e = buf.getInt(p) and entryMask
+                p += entryBytes
+                val id = e and idMask
+                if (id in lo until hi) acc.addIfAbsent(id, trigramCodebook[e ushr idBits])
+            }
+            for (i in fastEnd until end) {
                 val e = entryAt(p)
                 p += entryBytes
                 val id = e and idMask
@@ -404,8 +740,17 @@ class NgramModel private constructor(
         }
         var bow2 = 0f
         if (prev1Id in 0 until vocabularySize) {
-            var p = bigramEntriesBase + bigramStart[prev1Id] * entryBytes
-            for (i in bigramStart[prev1Id] until bigramStart[prev1Id + 1]) {
+            val start = bigramStart[prev1Id]
+            val end = bigramStart[prev1Id + 1]
+            var p = bigramEntriesBase + start * entryBytes
+            val fastEnd = if (end > start && bigramEntriesBase + (end - 1) * entryBytes <= lastIntOffset) end else start
+            for (i in start until fastEnd) {
+                val e = buf.getInt(p) and entryMask
+                p += entryBytes
+                val id = e and idMask
+                if (id in lo until hi) acc.addIfAbsent(id, bow3 + bigramCodebook[e ushr idBits])
+            }
+            for (i in fastEnd until end) {
                 val e = entryAt(p)
                 p += entryBytes
                 val id = e and idMask
@@ -416,8 +761,10 @@ class NgramModel private constructor(
         // Best unigram-backoff words in [lo, hi) that are not already candidates: bounded top-k scan that skips
         // blocks whose maximum cannot enter the list (ids ascend, so equal scores never displace earlier ids).
         val off = bow3 + bow2
-        val topIds = IntArray(limit)
-        val topScores = FloatArray(limit)
+        val scratch = completionScratches.get()
+        scratch.ensure(limit)
+        val topIds = scratch.ids
+        val topScores = scratch.scores
         var size = 0
         var id = lo
         while (id < hi) {
@@ -445,7 +792,7 @@ class NgramModel private constructor(
             id++
         }
         for (i in 0 until size) acc.addIfAbsent(topIds[i], topScores[i])
-        return acc.top(limit)
+        return true
     }
 
     /**
@@ -464,46 +811,89 @@ class NgramModel private constructor(
 
     // ------------------------------------------------------------------------------------------------ internals
 
-    /** The last context [logProb] saw on one thread and, once hashed, the values of its listed successors. */
-    private class ContextTable {
+    /** One cached bigram list for `prev1Id` (reused across every `prev2Id` that shares `prev1Id`). */
+    private class BigramTable {
         var prev1 = Int.MIN_VALUE
-        var prev2 = Int.MIN_VALUE
-        var state = FIRST
-        /** Open addressing over `0..mask` (-1 = empty); [values] holds the log probability of each listed id. */
+        var state = SCAN
+        var lastUsed = 0
+        var start = 0
+        var end = 0
+        var bow = 0f
         var ids = IntArray(0)
         var values = FloatArray(0)
         var mask = 0
-        /** Log probability offset of every word that neither list holds (both backoff weights). */
-        var missOffset = 0f
+
+        fun contains(wordId: Int): Boolean {
+            val ids = this.ids
+            val mask = this.mask
+            var i = mixId(wordId) and mask
+            while (true) {
+                val k = ids[i]
+                if (k == wordId) return true
+                if (k < 0) return false
+                i = (i + 1) and mask
+            }
+        }
 
         companion object {
-            /** Seen once: scan. */
-            const val FIRST = 0
-            /** Seen again but the lists are short: scan. */
             const val SCAN = 1
-            /** Seen again and hashed: look up. */
             const val HASHED = 2
         }
     }
 
-    private val contextTables = object : ThreadLocal<ContextTable>() {
-        override fun initialValue() = ContextTable()
+    /** One cached trigram list for `(prev1Id, prev2Id)` (at most 255 entries, fits in L1 cache). */
+    private class TrigramTable {
+        var prev1 = Int.MIN_VALUE
+        var prev2 = Int.MIN_VALUE
+        var state = ABSENT
+        var lastUsed = 0
+        var start = 0
+        var end = 0
+        var bow = 0f
+        var ids = IntArray(0)
+        var values = FloatArray(0)
+        var mask = 0
+
+        companion object {
+            const val ABSENT = 0
+            const val SCAN = 1
+            const val HASHED = 2
+        }
     }
 
-    /**
-     * Hashes the trigram and bigram lists of the context into [t] with the values [scanLogProb] returns (trigram
-     * entries first, the first occurrence of an id wins). Returns false, leaving [t] unchanged, when the lists hold
-     * fewer than [CONTEXT_TABLE_MIN_ENTRIES] entries.
-     */
-    private fun buildContextTable(t: ContextTable, prev1Id: Int, prev2Id: Int): Boolean {
-        val ctx = trigramContext(prev1Id, prev2Id)
-        val triStart = if (ctx >= 0) trigramEntryStart(ctx) else 0
-        val triEnd = if (ctx >= 0) triStart + trigramLength(ctx) else 0
-        val hasBigrams = prev1Id in 0 until vocabularySize
-        val biStart = if (hasBigrams) bigramStart[prev1Id] else 0
-        val biEnd = if (hasBigrams) bigramStart[prev1Id + 1] else 0
-        val n = (triEnd - triStart) + (biEnd - biStart)
-        if (n < CONTEXT_TABLE_MIN_ENTRIES) return false
+    private class ContextCache {
+        val biSlots = Array(BI_CACHE_SLOTS) { BigramTable() }
+        val triSlots = Array(TRI_CACHE_SLOTS) { TrigramTable() }
+        var biClock = 0
+        var triClock = 0
+        var pendingBiP1 = Int.MIN_VALUE
+        var pendingTriP1 = Int.MIN_VALUE
+        var pendingTriP2 = Int.MIN_VALUE
+    }
+
+    private val contextCaches = ThreadLocal.withInitial { ContextCache() }
+
+    private fun findHashedBigram(prev1Id: Int): BigramTable? {
+        if (prev1Id !in 0 until vocabularySize) return null
+        val slots = contextCaches.get().biSlots
+        for (s in 0 until BI_CACHE_SLOTS) {
+            val b = slots[s]
+            if (b.prev1 == prev1Id && b.state == BigramTable.HASHED) return b
+        }
+        return null
+    }
+
+    private fun buildBigramTable(t: BigramTable, prev1Id: Int) {
+        val biStart = bigramStart[prev1Id]
+        val biEnd = bigramStart[prev1Id + 1]
+        t.start = biStart
+        t.end = biEnd
+        t.bow = bigramBackoff(prev1Id)
+        val n = biEnd - biStart
+        if (n < CONTEXT_TABLE_MIN_ENTRIES) {
+            t.state = BigramTable.SCAN
+            return
+        }
         val capacity = Integer.highestOneBit(2 * n - 1) shl 1
         if (t.ids.size < capacity) {
             t.ids = IntArray(capacity)
@@ -513,40 +903,106 @@ class NgramModel private constructor(
         val values = t.values
         java.util.Arrays.fill(ids, 0, capacity, -1)
         val mask = capacity - 1
-        fun put(id: Int, value: Float) {
-            var i = mixId(id) and mask
+        var p = bigramEntriesBase + biStart * entryBytes
+        val fastEnd = if (biEnd > biStart && bigramEntriesBase + (biEnd - 1) * entryBytes <= lastIntOffset) biEnd else biStart
+        for (i in biStart until fastEnd) {
+            val e = buf.getInt(p) and entryMask
+            p += entryBytes
+            val id = e and idMask
+            var slot = mixId(id) and mask
             while (true) {
-                val k = ids[i]
-                if (k == id) return
-                if (k < 0) break
-                i = (i + 1) and mask
+                val k = ids[slot]
+                if (k == id) break
+                if (k < 0) {
+                    ids[slot] = id
+                    values[slot] = bigramCodebook[e ushr idBits]
+                    break
+                }
+                slot = (slot + 1) and mask
             }
-            ids[i] = id
-            values[i] = value
         }
-        // The same float operations in the same order as scanLogProb, so the values are identical.
-        var acc = 0f
-        if (ctx >= 0) {
-            var p = trigramEntriesBase + triStart * entryBytes
-            for (i in triStart until triEnd) {
-                val e = entryAt(p)
-                p += entryBytes
-                put(e and idMask, trigramCodebook[e ushr idBits])
+        for (i in fastEnd until biEnd) {
+            val e = entryAt(p)
+            p += entryBytes
+            val id = e and idMask
+            var slot = mixId(id) and mask
+            while (true) {
+                val k = ids[slot]
+                if (k == id) break
+                if (k < 0) {
+                    ids[slot] = id
+                    values[slot] = bigramCodebook[e ushr idBits]
+                    break
+                }
+                slot = (slot + 1) and mask
             }
-            acc += trigramBackoff(ctx)
-        }
-        if (hasBigrams) {
-            var p = bigramEntriesBase + biStart * entryBytes
-            for (i in biStart until biEnd) {
-                val e = entryAt(p)
-                p += entryBytes
-                put(e and idMask, acc + bigramCodebook[e ushr idBits])
-            }
-            acc += bigramBackoff(prev1Id)
         }
         t.mask = mask
-        t.missOffset = acc
-        return true
+        t.state = BigramTable.HASHED
+    }
+
+    private fun buildTrigramTable(t: TrigramTable, prev1Id: Int, prev2Id: Int) {
+        val ctx = trigramContext(prev1Id, prev2Id)
+        if (ctx < 0) {
+            t.state = TrigramTable.ABSENT
+            t.bow = 0f
+            return
+        }
+        val triStart = trigramEntryStart(ctx)
+        val triEnd = triStart + trigramLength(ctx)
+        t.start = triStart
+        t.end = triEnd
+        t.bow = trigramBackoff(ctx)
+        val n = triEnd - triStart
+        if (n < 16) {
+            t.state = TrigramTable.SCAN
+            return
+        }
+        val capacity = Integer.highestOneBit(2 * n - 1) shl 1
+        if (t.ids.size < capacity) {
+            t.ids = IntArray(capacity)
+            t.values = FloatArray(capacity)
+        }
+        val ids = t.ids
+        val values = t.values
+        java.util.Arrays.fill(ids, 0, capacity, -1)
+        val mask = capacity - 1
+        var p = trigramEntriesBase + triStart * entryBytes
+        val fastEnd = if (triEnd > triStart && trigramEntriesBase + (triEnd - 1) * entryBytes <= lastIntOffset) triEnd else triStart
+        for (i in triStart until fastEnd) {
+            val e = buf.getInt(p) and entryMask
+            p += entryBytes
+            val id = e and idMask
+            var slot = mixId(id) and mask
+            while (true) {
+                val k = ids[slot]
+                if (k == id) break
+                if (k < 0) {
+                    ids[slot] = id
+                    values[slot] = trigramCodebook[e ushr idBits]
+                    break
+                }
+                slot = (slot + 1) and mask
+            }
+        }
+        for (i in fastEnd until triEnd) {
+            val e = entryAt(p)
+            p += entryBytes
+            val id = e and idMask
+            var slot = mixId(id) and mask
+            while (true) {
+                val k = ids[slot]
+                if (k == id) break
+                if (k < 0) {
+                    ids[slot] = id
+                    values[slot] = trigramCodebook[e ushr idBits]
+                    break
+                }
+                slot = (slot + 1) and mask
+            }
+        }
+        t.mask = mask
+        t.state = TrigramTable.HASHED
     }
 
     private fun unigram(id: Int): Float {
@@ -584,11 +1040,22 @@ class NgramModel private constructor(
 
     /** Probability code of [wordId] among entries `from until to` of the table at [base], or -1. */
     private fun findEntry(base: Int, from: Int, to: Int, wordId: Int): Int {
-        var p = base + from * entryBytes
-        for (i in from until to) {
+        if (from >= to) return -1
+        val step = entryBytes
+        val mask = idMask
+        val eMask = entryMask
+        val b = buf
+        var p = base + from * step
+        val fastEnd = if (base + (to - 1) * step <= lastIntOffset) to else from
+        for (i in from until fastEnd) {
+            val e = b.getInt(p) and eMask
+            if ((e and mask) == wordId) return e ushr idBits
+            p += step
+        }
+        for (i in fastEnd until to) {
             val e = entryAt(p)
-            if ((e and idMask) == wordId) return e ushr idBits
-            p += entryBytes
+            if ((e and mask) == wordId) return e ushr idBits
+            p += step
         }
         return -1
     }
@@ -646,13 +1113,100 @@ class NgramModel private constructor(
         return len - b.size
     }
 
+    /** Zero-allocation comparison of [len] buffer bytes at [off] with a pure-ASCII string [s]. */
+    private fun compareBytesAscii(off: Int, len: Int, s: String): Int {
+        val slen = s.length
+        val n = minOf(len, slen)
+        val b = buf
+        for (i in 0 until n) {
+            val x = b.get(off + i).toInt() and 0xFF
+            val y = s[i].code
+            if (x != y) return x - y
+        }
+        return len - slen
+    }
+
+    private fun isPlainAsciiNoApostrophe(s: String): Boolean {
+        for (i in 0 until s.length) {
+            val c = s[i]
+            if (c.code > 0x7F || c == '\'') return false
+        }
+        return true
+    }
+
+    private fun lowerBoundAscii1(b0: Byte): Int {
+        val target = b0.toInt() and 0xFF
+        var lo = 1
+        var hi = vocabularySize
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val fi = foldIndex(mid)
+            val off = if (fi >= 0) foldOffsets[fi] else vocabOffsets[mid]
+            val len = if (fi >= 0) foldOffsets[fi + 1] - off else vocabOffsets[mid + 1] - off
+            val x = if (len > 0) buf.get(off).toInt() and 0xFF else -1
+            if (x < target) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun lowerBoundAscii2(lo0: Int, hi0: Int, b0: Byte, b1: Byte): Int {
+        val t0 = b0.toInt() and 0xFF
+        val t1 = b1.toInt() and 0xFF
+        var lo = lo0
+        var hi = hi0
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val fi = foldIndex(mid)
+            val off = if (fi >= 0) foldOffsets[fi] else vocabOffsets[mid]
+            val len = if (fi >= 0) foldOffsets[fi + 1] - off else vocabOffsets[mid + 1] - off
+            val cmp = when {
+                len == 0 -> -1
+                else -> {
+                    val x0 = buf.get(off).toInt() and 0xFF
+                    if (x0 != t0) x0 - t0
+                    else if (len == 1) -1
+                    else (buf.get(off + 1).toInt() and 0xFF) - t1
+                }
+            }
+            if (cmp < 0) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private val stringBufs = ThreadLocal.withInitial { ByteArray(64) }
+
     private fun string(from: Int, to: Int): String {
-        val bytes = ByteArray(to - from)
-        for (i in bytes.indices) bytes[i] = buf.get(from + i)
-        return String(bytes, Charsets.UTF_8)
+        val len = to - from
+        var bytes = stringBufs.get()
+        if (bytes.size < len) {
+            bytes = ByteArray(maxOf(len, bytes.size * 2))
+            stringBufs.set(bytes)
+        }
+        val b = buf
+        var ascii = true
+        for (i in 0 until len) {
+            val v = b.get(from + i)
+            bytes[i] = v
+            if (v < 0) ascii = false
+        }
+        return String(bytes, 0, len, if (ascii) Charsets.ISO_8859_1 else Charsets.UTF_8)
+    }
+
+    private class CompletionScratch {
+        var ids = IntArray(32)
+        var scores = FloatArray(32)
+        fun ensure(cap: Int) {
+            if (ids.size < cap) {
+                ids = IntArray(cap)
+                scores = FloatArray(cap)
+            }
+        }
     }
 
     private val idSets = ThreadLocal.withInitial { IdSet() }
+    private val eligibleSets = ThreadLocal.withInitial { IdSet() }
+    private val collectors = ThreadLocal.withInitial { Collector() }
+    private val completionScratches = ThreadLocal.withInitial { CompletionScratch() }
 
     /** A reusable open-addressing set of word ids (one per thread), cleared in O(1) by a generation stamp. */
     private class IdSet {
@@ -675,15 +1229,16 @@ class NgramModel private constructor(
             }
         }
 
-        fun add(id: Int) {
+        fun add(id: Int): Boolean {
             val mask = keys.size - 1
             var i = mix(id) and mask
             while (stamps[i] == stamp) {
-                if (keys[i] == id) return
+                if (keys[i] == id) return false
                 i = (i + 1) and mask
             }
             stamps[i] = stamp
             keys[i] = id
+            return true
         }
 
         fun contains(id: Int): Boolean {
@@ -699,34 +1254,53 @@ class NgramModel private constructor(
         private fun mix(id: Int): Int = (id * -0x61c88647) ushr 7
     }
 
-    /** Candidate accumulator with an open-addressing id set, so membership checks stay O(1). */
-    private class Collector(capacity: Int) {
-        private var ids = IntArray(capacity * 4 + 8)
-        private var scores = FloatArray(capacity * 4 + 8)
-        private var size = 0
-        private var table = IntArray(64) { -1 }
+    /** Reusable candidate accumulator with a generation-stamped open-addressing id set (zero per-call table allocs). */
+    private class Collector(initialCapacity: Int = 64) {
+        private var ids = IntArray(initialCapacity * 4 + 8)
+        private var scores = FloatArray(initialCapacity * 4 + 8)
+        var size = 0
+            private set
+        private var table = IntArray(256)
+        private var stamps = IntArray(256)
+        private var stamp = 0
+        private var bestIds = IntArray(64)
+        private var bestScores = FloatArray(64)
+
+        fun reset(expectedLimit: Int) {
+            size = 0
+            stamp++
+            if (stamp == Int.MAX_VALUE) {
+                stamps.fill(0)
+                stamp = 1
+            }
+            val need = expectedLimit * 4 + 8
+            if (ids.size < need) {
+                ids = IntArray(need)
+                scores = FloatArray(need)
+            }
+        }
 
         fun contains(id: Int): Boolean {
             val mask = table.size - 1
+            val st = stamp
             var i = mix(id) and mask
-            while (true) {
-                val t = table[i]
-                if (t == -1) return false
-                if (t == id) return true
+            while (stamps[i] == st) {
+                if (table[i] == id) return true
                 i = (i + 1) and mask
             }
+            return false
         }
 
         fun addIfAbsent(id: Int, score: Float): Boolean {
             if ((size + 1) * 2 > table.size) rehash(table.size * 2)
             val mask = table.size - 1
+            val st = stamp
             var i = mix(id) and mask
-            while (true) {
-                val t = table[i]
-                if (t == id) return false
-                if (t == -1) break
+            while (stamps[i] == st) {
+                if (table[i] == id) return false
                 i = (i + 1) and mask
             }
+            stamps[i] = st
             table[i] = id
             if (size == ids.size) {
                 ids = ids.copyOf(size * 2)
@@ -739,22 +1313,65 @@ class NgramModel private constructor(
         }
 
         private fun rehash(newSize: Int) {
-            table = IntArray(newSize) { -1 }
+            table = IntArray(newSize)
+            stamps = IntArray(newSize)
+            stamp = 1
             val mask = newSize - 1
             for (k in 0 until size) {
                 var i = mix(ids[k]) and mask
-                while (table[i] != -1) i = (i + 1) and mask
+                while (stamps[i] == 1) i = (i + 1) and mask
+                stamps[i] = 1
                 table[i] = ids[k]
             }
         }
 
         private fun mix(id: Int): Int = (id * -0x61c88647) ushr 7
 
+        /** The [limit]-th highest score currently collected, or `-Inf` if fewer than [limit] entries exist. */
+        fun kthScore(limit: Int): Float {
+            if (size < limit || limit <= 0) return Float.NEGATIVE_INFINITY
+            if (bestScores.size < limit) {
+                bestScores = FloatArray(limit)
+                bestIds = IntArray(limit)
+            }
+            var filled = 0
+            for (k in 0 until size) {
+                val sc = scores[k]
+                if (filled == limit && sc <= bestScores[limit - 1]) continue
+                var pos = if (filled < limit) filled++ else limit - 1
+                while (pos > 0 && sc > bestScores[pos - 1]) {
+                    bestScores[pos] = bestScores[pos - 1]
+                    pos--
+                }
+                bestScores[pos] = sc
+            }
+            return bestScores[limit - 1]
+        }
+
         /** Best [limit] candidates by score descending, ties by lower id (partial insertion sort, no boxing). */
         fun top(limit: Int): List<NgramCandidate> {
             val n = minOf(limit, size)
-            val bestIds = IntArray(n)
-            val bestScores = FloatArray(n)
+            if (n == 0) return emptyList()
+            selectTop(n)
+            return List(n) { NgramCandidate(bestIds[it], bestScores[it]) }
+        }
+
+        fun topInto(limit: Int, outIds: IntArray, outScores: DoubleArray): Int {
+            val n = minOf(limit, size, outIds.size, outScores.size)
+            if (n == 0) return 0
+            selectTop(n)
+            for (i in 0 until n) {
+                outIds[i] = bestIds[i]
+                outScores[i] = bestScores[i].toDouble()
+            }
+            return n
+        }
+
+        private fun selectTop(n: Int) {
+            if (bestIds.size < n) {
+                bestIds = IntArray(n)
+                bestScores = FloatArray(n)
+            }
             var filled = 0
             for (k in 0 until size) {
                 val id = ids[k]
@@ -769,7 +1386,6 @@ class NgramModel private constructor(
                 bestScores[pos] = sc
                 bestIds[pos] = id
             }
-            return List(n) { NgramCandidate(bestIds[it], bestScores[it]) }
         }
 
         private fun better(s1: Float, id1: Int, s2: Float, id2: Int): Boolean {
@@ -800,6 +1416,10 @@ class NgramModel private constructor(
         private const val TRIGRAM_SAMPLE_MASK = (1 shl TRIGRAM_SAMPLE_SHIFT) - 1
         /** Contexts with fewer listed successors are scanned; see [logProb]. */
         private const val CONTEXT_TABLE_MIN_ENTRIES = 32
+        /** Number of hashed per-prev1 bigram lists retained per thread. */
+        private const val BI_CACHE_SLOTS = 8
+        /** Number of hashed per-(prev1,prev2) trigram lists retained per thread. */
+        private const val TRI_CACHE_SLOTS = 4
         private val MAGIC = byteArrayOf('O'.code.toByte(), 'K'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte())
 
         /**
