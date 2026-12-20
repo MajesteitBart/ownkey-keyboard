@@ -167,8 +167,9 @@ class SubtypeSecondaryLocalesTest : FunSpec({
 })
 
 class LatinDictionaryAssetsTest : FunSpec({
-    test("every listed n-gram model is bundled and every bundled model is listed") {
-        val listed = LatinDictionaryAssets.NgramModels.values.map { File("src/main/assets/$it") }
+    test("every listed n-gram model and reranker is bundled and every bundled binary is listed") {
+        val listed = (LatinDictionaryAssets.NgramModels.values + LatinDictionaryAssets.NeuralRerankerPath)
+            .map { File("src/main/assets/$it") }
         listed.forEach { it.isFile shouldBe true }
         val bundled = File("src/main/assets/ime/dict/ngram").listFiles { file -> file.extension == "bin" }
             .orEmpty()

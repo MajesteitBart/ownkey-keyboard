@@ -17,6 +17,7 @@
 package org.florisboard.lib.prediction
 
 import org.florisboard.lib.prediction.neural.NeuralReranker
+import java.util.Collections
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
@@ -283,7 +284,34 @@ class PredictionEngine private constructor(
         val neuralMaps: Array<ShortArray>? = reranker?.let { r ->
             Array(list.size) { r.bindVocabulary(list[it].model) }
         }
+
+        /** Shared 4-slot LRU cache of resolved context snapshots (language weights + cached neural context vector). */
+        val contextCacheLock = Any()
+        val contextCache = arrayOfNulls<ContextSnapshot>(CONTEXT_CACHE_SLOTS)
+        var contextCacheClock = 0L
     }
+
+    private data class ContextWeightKey(
+        val secondaryLanguageLogPrior: Double,
+        val languageEvidenceWords: Int,
+        val languageEvidenceWeight: Double,
+        val languageEvidenceDecay: Double,
+        val languageEvidenceUnigramMix: Double,
+        val oovLogProb: Double,
+        val minLanguageWeight: Double,
+        val nextWordMinLanguageWeight: Double,
+    )
+
+    private val contextWeightKey = ContextWeightKey(
+        secondaryLanguageLogPrior = config.secondaryLanguageLogPrior,
+        languageEvidenceWords = config.languageEvidenceWords,
+        languageEvidenceWeight = config.languageEvidenceWeight,
+        languageEvidenceDecay = config.languageEvidenceDecay,
+        languageEvidenceUnigramMix = config.languageEvidenceUnigramMix,
+        oovLogProb = config.oovLogProb,
+        minLanguageWeight = config.minLanguageWeight,
+        nextWordMinLanguageWeight = config.nextWordMinLanguageWeight,
+    )
 
     private val langs: List<Lang> get() = shared.list
 
@@ -297,6 +325,7 @@ class PredictionEngine private constructor(
     private val logPriors = DoubleArray(langs.size) { if (it == 0) 0.0 else config.secondaryLanguageLogPrior }
 
     private class ContextSnapshot(
+        val weightKey: ContextWeightKey,
         val context: PredictionContext,
         val ctx: List<LangContext>,
         val rawWeights: DoubleArray,
@@ -304,8 +333,10 @@ class PredictionEngine private constructor(
         val nextWordLogWeights: DoubleArray,
         val weightMap: Map<String, Double>,
     ) {
+        @Volatile
         var neuralH: FloatArray? = null
-        var neuralComputed: Boolean = false
+        val neuralComputed: Boolean get() = neuralH != null
+        var stamp: Long = 0L
     }
 
     private class EngineScratch(langCount: Int) {
@@ -319,8 +350,6 @@ class PredictionEngine private constructor(
         var rerankIdx = IntArray(64)
         var rerankG = DoubleArray(64)
         var rerankZ = DoubleArray(64)
-        var ctx0: ContextSnapshot? = null
-        var ctx1: ContextSnapshot? = null
 
         fun ensureRerank(size: Int) {
             if (rerankIdx.size < size) {
@@ -350,14 +379,17 @@ class PredictionEngine private constructor(
 
     private val scratches = ThreadLocal.withInitial { EngineScratch(langs.size) }
 
-    private fun resolveContext(context: PredictionContext, scratch: EngineScratch): ContextSnapshot {
-        val c0 = scratch.ctx0
-        if (c0 != null && c0.context == context) return c0
-        val c1 = scratch.ctx1
-        if (c1 != null && c1.context == context) {
-            scratch.ctx1 = c0
-            scratch.ctx0 = c1
-            return c1
+    private fun resolveContext(context: PredictionContext): ContextSnapshot {
+        val key = contextWeightKey
+        synchronized(shared.contextCacheLock) {
+            val cache = shared.contextCache
+            for (i in cache.indices) {
+                val snap = cache[i]
+                if (snap != null && snap.weightKey == key && snap.context == context) {
+                    snap.stamp = ++shared.contextCacheClock
+                    return snap
+                }
+            }
         }
         val ctx = contextIds(context)
         val rawWeights = rawLanguageWeights(ctx)
@@ -370,12 +402,33 @@ class PredictionEngine private constructor(
         } else {
             logWeights
         }
-        val weightMap = LinkedHashMap<String, Double>(languages.size * 2).apply {
-            for (i in languages.indices) put(languages[i], weights[i])
+        val weightMap = Collections.unmodifiableMap(
+            LinkedHashMap<String, Double>(languages.size * 2).apply {
+                for (i in languages.indices) put(languages[i], weights[i])
+            },
+        )
+        val snap = ContextSnapshot(key, context, ctx, rawWeights, logWeights, nwLogWeights, weightMap)
+        synchronized(shared.contextCacheLock) {
+            val cache = shared.contextCache
+            var dstIdx = 0
+            var dstStamp = Long.MAX_VALUE
+            for (i in cache.indices) {
+                val existing = cache[i]
+                if (existing != null && existing.weightKey == key && existing.context == context) {
+                    existing.stamp = ++shared.contextCacheClock
+                    return existing
+                }
+                if (existing == null) {
+                    dstIdx = i
+                    dstStamp = Long.MIN_VALUE
+                } else if (existing.stamp < dstStamp) {
+                    dstIdx = i
+                    dstStamp = existing.stamp
+                }
+            }
+            snap.stamp = ++shared.contextCacheClock
+            cache[dstIdx] = snap
         }
-        val snap = ContextSnapshot(context, ctx, rawWeights, logWeights, nwLogWeights, weightMap)
-        scratch.ctx1 = c0
-        scratch.ctx0 = snap
         return snap
     }
 
@@ -469,7 +522,7 @@ class PredictionEngine private constructor(
         val norm = TextFolding.normalizeWord(trimmed)
         val kf = TextFolding.keyForm(norm)
         val scratch = scratches.get()
-        val snap = resolveContext(context, scratch)
+        val snap = resolveContext(context)
         val ctx = snap.ctx
         val logWeights = snap.logWeights
         val weightMap = snap.weightMap
@@ -653,7 +706,7 @@ class PredictionEngine private constructor(
         if (committedNorm.isEmpty() || TextFolding.keyForm(nextNorm).isEmpty()) return null
         if (isProtected != null && (isProtected(norm) || isProtected(committedNorm))) return null
         val scratch = scratches.get()
-        val snap = resolveContext(context, scratch)
+        val snap = resolveContext(context)
         val ctx = snap.ctx
         val nextIds = IntArray(langs.size) { l -> idOf(langs[l], nextNorm) }
         val logWeights = if (config.reviseUseNextForLanguage && langs.size > 1) {
@@ -1724,7 +1777,7 @@ class PredictionEngine private constructor(
 
     private fun neuralContextVector(snap: ContextSnapshot, scratch: EngineScratch): FloatArray? {
         val r = shared.reranker ?: return null
-        if (snap.neuralComputed) return snap.neuralH
+        snap.neuralH?.let { return it }
         var domIdx = 0
         var domW = snap.rawWeights[0]
         for (i in 1 until snap.rawWeights.size) {
@@ -1757,7 +1810,6 @@ class PredictionEngine private constructor(
         }
         val h = r.encodeContext(tokBuf, len).copyOf()
         snap.neuralH = h
-        snap.neuralComputed = true
         return h
     }
 
@@ -2102,6 +2154,7 @@ class PredictionEngine private constructor(
     companion object {
         private const val INF = 1e9f
         private const val UNCOMPUTED_ID = -2
+        private const val CONTEXT_CACHE_SLOTS = 4
 
         private val NO_SUCCESSORS = IntArray(0) to IntArray(0)
 

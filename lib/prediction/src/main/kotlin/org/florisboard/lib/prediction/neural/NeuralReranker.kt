@@ -24,6 +24,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.exp
 import kotlin.math.sqrt
 
@@ -34,8 +35,8 @@ import kotlin.math.sqrt
  * (`EMBQ`, ~10-11 MB for 55k words x 192 dims) is read directly from the mapped [ByteBuffer] without copying onto the
  * Java heap; only the compact quantized Transformer core (~0.6 MB) and vocabulary offsets live in heap memory.
  *
- * Thread-safe: all model weights are immutable after [load], and per-thread KV caches + scratch vectors live in a
- * [ThreadLocal].
+ * Thread-safe: all model weights are immutable after [load], scratch vectors live in a [ThreadLocal], and the 4-slot
+ * LRU KV cache is shared across threads under a short lock while Transformer forward passes execute lock-free.
  */
 class NeuralReranker private constructor(
     private val buf: ByteBuffer,
@@ -135,7 +136,7 @@ class NeuralReranker private constructor(
     private class CacheSlot(nLayers: Int, maxCtx: Int, dModel: Int) {
         val tokens = IntArray(maxCtx)
         var len: Int = 0
-        var stamp: Int = 0
+        var stamp: Long = 0L
         val kCache = FloatArray(nLayers * maxCtx * dModel)
         val vCache = FloatArray(nLayers * maxCtx * dModel)
         val h = FloatArray(dModel)
@@ -149,11 +150,19 @@ class NeuralReranker private constructor(
         val ffn = FloatArray(ffnDim)
         val attScores = FloatArray(maxCtx)
         val strBuf = ByteArray(256)
-        val slots = Array(CACHE_SLOTS) { CacheSlot(nLayers, maxCtx, dModel) }
-        var clock = 0
+        val normTokens = IntArray(maxCtx)
+        val outH = FloatArray(dModel)
     }
 
     private val threadStates = ThreadLocal.withInitial { ThreadState() }
+    private val cacheLock = Any()
+    private val sharedSlots = Array(CACHE_SLOTS) { CacheSlot(nLayers, maxCtx, dModel) }
+    private val freeSlots = ArrayDeque<CacheSlot>(MAX_FREE_SLOTS)
+    private var sharedClock = 0L
+    private val forwardStepsCounter = AtomicLong(0L)
+
+    /** Total Transformer token forward steps executed by this instance (for cache-reuse verification in tests). */
+    internal val forwardSteps: Long get() = forwardStepsCounter.get()
 
     /** Token string at [id] (`0 <= id < vocabSize`). */
     fun token(id: Int): String {
@@ -214,68 +223,57 @@ class NeuralReranker private constructor(
 
     /**
      * Encodes the context token sequence `tokens[0 until len]` (`1 <= len <= maxCtx`) and returns the final normalized
-     * hidden state `h` (length [dModel]). The returned array belongs to the calling thread's KV cache and must be
+     * hidden state `h` (length [dModel]). The returned array belongs to the calling thread's scratch state and must be
      * read (never mutated) before the next [encodeContext] call on the same thread.
      */
     fun encodeContext(tokens: IntArray, len: Int): FloatArray {
         require(len in 1..maxCtx) { "context length $len must be in 1..$maxCtx" }
         val st = threadStates.get()
-        st.clock++
-
-        // 1. Check exact hit and longest cached prefix in the 4-slot per-thread LRU.
-        var bestPrefixSlot: CacheSlot? = null
-        var bestPrefixLen = 0
-        var lruSlot = st.slots[0]
-        for (slot in st.slots) {
-            if (slot.stamp < lruSlot.stamp) lruSlot = slot
-            if (slot.len == 0) continue
-            val maxMatch = minOf(slot.len, len)
-            var p = 0
-            while (p < maxMatch && slot.tokens[p] == tokens[p]) p++
-            if (p == len && slot.len == len) {
-                slot.stamp = st.clock
-                return slot.h
-            }
-            // Never advance startT all the way to len: the last token t = len - 1 must run to produce `x` for finalNorm.
-            val usablePrefix = minOf(p, len - 1)
-            if (usablePrefix > bestPrefixLen) {
-                bestPrefixLen = usablePrefix
-                bestPrefixSlot = slot
-            }
+        val normTokens = st.normTokens
+        for (i in 0 until len) {
+            val tok = tokens[i]
+            normTokens[i] = if (tok in 0 until vocabSize) tok else UNK_ID
         }
 
-        // 2. Choose destination slot: avoid overwriting the parent slot so previous-word revision stays hot.
-        val dst = if (lruSlot === bestPrefixSlot) {
-            var alt = st.slots[0]
-            var altStamp = Int.MAX_VALUE
-            for (slot in st.slots) {
-                if (slot !== bestPrefixSlot && slot.stamp < altStamp) {
-                    alt = slot
-                    altStamp = slot.stamp
+        // 1. Probe the shared 4-slot LRU cache under a short lock (exact hit or copy longest cached KV prefix).
+        var bestPrefixSlot: CacheSlot? = null
+        var startT = 0
+        val workSlot: CacheSlot
+        synchronized(cacheLock) {
+            var bestPrefixLen = 0
+            for (slot in sharedSlots) {
+                if (slot.len == 0) continue
+                val maxMatch = minOf(slot.len, len)
+                var p = 0
+                while (p < maxMatch && slot.tokens[p] == normTokens[p]) p++
+                if (p == len && slot.len == len) {
+                    slot.stamp = ++sharedClock
+                    System.arraycopy(slot.h, 0, st.outH, 0, dModel)
+                    return st.outH
+                }
+                // Never advance startT all the way to len: the last token t = len - 1 must run to produce `x` for finalNorm.
+                val usablePrefix = minOf(p, len - 1)
+                if (usablePrefix > bestPrefixLen) {
+                    bestPrefixLen = usablePrefix
+                    bestPrefixSlot = slot
                 }
             }
-            alt
-        } else {
-            lruSlot
-        }
-
-        // 3. Copy cached KV prefix if available (tiny ~18 KB arraycopy vs full prefill).
-        val startT: Int
-        if (bestPrefixSlot != null && bestPrefixLen > 0) {
-            for (i in 0 until bestPrefixLen) dst.tokens[i] = tokens[i]
-            val layerStride = maxCtx * dModel
-            val copyFloats = bestPrefixLen * dModel
-            for (l in 0 until nLayers) {
-                val base = l * layerStride
-                System.arraycopy(bestPrefixSlot.kCache, base, dst.kCache, base, copyFloats)
-                System.arraycopy(bestPrefixSlot.vCache, base, dst.vCache, base, copyFloats)
+            workSlot = freeSlots.removeLastOrNull() ?: CacheSlot(nLayers, maxCtx, dModel)
+            val prefixSlot = bestPrefixSlot
+            if (prefixSlot != null && bestPrefixLen > 0) {
+                System.arraycopy(normTokens, 0, workSlot.tokens, 0, bestPrefixLen)
+                val layerStride = maxCtx * dModel
+                val copyFloats = bestPrefixLen * dModel
+                for (l in 0 until nLayers) {
+                    val base = l * layerStride
+                    System.arraycopy(prefixSlot.kCache, base, workSlot.kCache, base, copyFloats)
+                    System.arraycopy(prefixSlot.vCache, base, workSlot.vCache, base, copyFloats)
+                }
+                startT = bestPrefixLen
             }
-            startT = bestPrefixLen
-        } else {
-            startT = 0
         }
 
-        // 4. Advance only the uncomputed steps `startT until len`.
+        // 2. Advance only the uncomputed steps `startT until len` completely lock-free on `workSlot`.
         val x = st.x
         val u = st.u
         val qkv = st.qkv
@@ -286,10 +284,12 @@ class NeuralReranker private constructor(
         val hd = headDim
         val nh = nHeads
         val layerStride = maxCtx * d
+        val kCache = workSlot.kCache
+        val vCache = workSlot.vCache
 
         for (t in startT until len) {
-            val tok = tokens[t].let { if (it in 0 until vocabSize) it else UNK_ID }
-            dst.tokens[t] = tok
+            val tok = normTokens[t]
+            workSlot.tokens[t] = tok
             loadInputEmbedding(tok, t, x)
             for (l in 0 until nLayers) {
                 val layer = layers[l]
@@ -298,13 +298,11 @@ class NeuralReranker private constructor(
 
                 // Store K and V at position t in this layer's cache.
                 val kvOff = l * layerStride + t * d
-                System.arraycopy(qkv, d, dst.kCache, kvOff, d)
-                System.arraycopy(qkv, 2 * d, dst.vCache, kvOff, d)
+                System.arraycopy(qkv, d, kCache, kvOff, d)
+                System.arraycopy(qkv, 2 * d, vCache, kvOff, d)
 
                 // Causal multi-head self-attention over s = 0..t.
                 val layerBase = l * layerStride
-                val kCache = dst.kCache
-                val vCache = dst.vCache
                 for (h in 0 until nh) {
                     val hOff = h * hd
                     var maxScore = Float.NEGATIVE_INFINITY
@@ -357,10 +355,51 @@ class NeuralReranker private constructor(
             }
         }
 
-        rmsNorm(x, finalNorm, dst.h)
-        dst.len = len
-        dst.stamp = st.clock
-        return dst.h
+        rmsNorm(x, finalNorm, workSlot.h)
+        System.arraycopy(workSlot.h, 0, st.outH, 0, d)
+        workSlot.len = len
+        forwardStepsCounter.addAndGet((len - startT).toLong())
+
+        // 3. Publish `workSlot` into the shared 4-slot LRU (avoiding evicting `bestPrefixSlot` so revision stays hot).
+        synchronized(cacheLock) {
+            for (slot in sharedSlots) {
+                if (slot.len == len) {
+                    var same = true
+                    for (i in 0 until len) {
+                        if (slot.tokens[i] != normTokens[i]) {
+                            same = false
+                            break
+                        }
+                    }
+                    if (same) {
+                        slot.stamp = ++sharedClock
+                        if (freeSlots.size < MAX_FREE_SLOTS) {
+                            workSlot.len = 0
+                            freeSlots.addLast(workSlot)
+                        }
+                        return st.outH
+                    }
+                }
+            }
+            var dstIdx = -1
+            var dstStamp = Long.MAX_VALUE
+            for (i in sharedSlots.indices) {
+                val slot = sharedSlots[i]
+                if (slot !== bestPrefixSlot && slot.stamp < dstStamp) {
+                    dstIdx = i
+                    dstStamp = slot.stamp
+                }
+            }
+            if (dstIdx < 0) dstIdx = 0
+            val evicted = sharedSlots[dstIdx]
+            workSlot.stamp = ++sharedClock
+            sharedSlots[dstIdx] = workSlot
+            if (freeSlots.size < MAX_FREE_SLOTS) {
+                evicted.len = 0
+                freeSlots.addLast(evicted)
+            }
+        }
+        return st.outH
     }
 
     /**
@@ -469,6 +508,7 @@ class NeuralReranker private constructor(
         private const val HEADER_SIZE = 48
         private const val VERSION_1 = 1
         private const val CACHE_SLOTS = 4
+        private const val MAX_FREE_SLOTS = 2
 
         const val UNK_ID = 0
         const val BOS_NL_ID = 1

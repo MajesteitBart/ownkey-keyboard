@@ -209,4 +209,75 @@ class NeuralRerankerTest : FunSpec({
         // Autocorrect still fixes obvious typo.
         withNn.suggest(ctx, "mornign").autocorrect?.word shouldBe "morning"
     }
+
+    test("shared KV cache and context snapshots reuse prefill across worker threads and derived engines") {
+        val ref = loadReferenceJson()
+        val cases = ref.getValue("cases").jsonArray.map { it.jsonObject }
+        val longest = cases.maxBy { it.getValue("tokenIds").jsonArray.size }
+        val fullToks = longest.getValue("tokenIds").jsonArray.map { it.jsonPrimitive.int }.toIntArray()
+        require(fullToks.size >= 3)
+
+        val reranker = NeuralReranker.load(ByteBuffer.wrap(loadFixtureBytes()))
+        val prefixLen = fullToks.size - 1
+        fun <T> onFreshThread(block: () -> T): T {
+            var result: T? = null
+            var error: Throwable? = null
+            val thread = Thread {
+                try {
+                    result = block()
+                } catch (t: Throwable) {
+                    error = t
+                }
+            }
+            thread.start()
+            thread.join()
+            error?.let { throw it }
+            @Suppress("UNCHECKED_CAST")
+            return result as T
+        }
+
+        // Thread 1 computes the prefix from scratch.
+        val h1 = onFreshThread { reranker.encodeContext(fullToks, prefixLen).copyOf() }
+        reranker.forwardSteps shouldBe prefixLen.toLong()
+
+        // A brand-new thread requesting the exact same prefix must hit the shared KV cache (0 forward steps).
+        val h2 = onFreshThread { reranker.encodeContext(fullToks, prefixLen).copyOf() }
+        reranker.forwardSteps shouldBe prefixLen.toLong()
+        h2.toList() shouldBe h1.toList()
+
+        // Extending by 1 token on another fresh thread must only compute 1 incremental step, not a full prefill.
+        val hExt = onFreshThread { reranker.encodeContext(fullToks, fullToks.size).copyOf() }
+        reranker.forwardSteps shouldBe (prefixLen + 1).toLong()
+
+        val fresh = NeuralReranker.load(ByteBuffer.wrap(loadFixtureBytes()))
+        val hCold = fresh.encodeContext(fullToks, fullToks.size).copyOf()
+        for (j in hExt.indices) {
+            abs(hExt[j] - hCold[j]).toDouble() shouldBeLessThan 1e-5
+        }
+
+        // PredictionEngine shares ContextSnapshot + neuralH across nextWord (baseConfig) and score (derived config) on different threads.
+        val en = TestNgramModel(
+            "en",
+            unigrams = mapOf(
+                "i" to 5000L, "you" to 4000L, "good" to 2000L, "morning" to 1500L, "monday" to 1200L,
+            ),
+            bigrams = mapOf(
+                (TestNgramModel.BOS to "good") to 800L, ("good" to "morning") to 600L, ("good" to "monday") to 400L,
+            ),
+        )
+        val engineReranker = NeuralReranker.load(ByteBuffer.wrap(loadFixtureBytes()))
+        val baseEngine = PredictionEngine(listOf(en), reranker = engineReranker)
+        val derivedEngine = baseEngine.withConfig(baseEngine.config.copy(deltaKnown = baseEngine.config.deltaKnown + 0.5))
+        val ctx = PredictionContext(listOf("good"))
+
+        onFreshThread { baseEngine.suggest(ctx, "") }
+        val stepsAfterNextWord = engineReranker.forwardSteps
+        (stepsAfterNextWord > 0L) shouldBe true
+
+        // Keystrokes on derivedEngine across fresh threads must reuse the cached neuralH with 0 extra forward steps.
+        onFreshThread { derivedEngine.suggest(ctx, "m") }
+        onFreshThread { derivedEngine.suggest(ctx, "mo") }
+        onFreshThread { derivedEngine.suggest(ctx, "mornign") }
+        engineReranker.forwardSteps shouldBe stepsAfterNextWord
+    }
 })
