@@ -65,7 +65,9 @@ sealed interface SnyggPropertySetEditor {
 }
 
 class SnyggSinglePropertySetEditor(initProperties: Map<String, SnyggValue>? = null) : SnyggPropertySetEditor {
-    val uuid = UUID.randomUUID().toString()
+    // Only the theme editor reads uuid as a Compose key; runtime style queries discard the editor
+    // immediately after build(), so generating this lazily avoids SecureRandom calls on every query.
+    val uuid: String by lazy { UUID.randomUUID().toString() }
     val properties = mutableMapOf<String, SnyggValue>()
 
     init {

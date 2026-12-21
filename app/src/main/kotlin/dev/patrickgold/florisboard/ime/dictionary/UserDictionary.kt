@@ -375,21 +375,22 @@ class SystemUserDictionaryDatabase(context: Context) : UserDictionaryDatabase {
                 null,
                 null
             ) ?: return listOf()
-            if (cursor.count <= 0) {
-                return listOf()
-            }
-            val localeIndex = cursor.getColumnIndex(UserDictionary.Words.LOCALE)
-            val retList = mutableSetOf<FlorisLocale?>()
-            while (cursor.moveToNext()) {
-                val localeStr = cursor.getString(localeIndex)
-                if (localeStr == null) {
-                    retList.add(null)
-                } else {
-                    retList.add(FlorisLocale.fromTag(localeStr))
+            return cursor.use {
+                if (it.count <= 0) {
+                    return@use listOf()
                 }
+                val localeIndex = it.getColumnIndex(UserDictionary.Words.LOCALE)
+                val retList = mutableSetOf<FlorisLocale?>()
+                while (it.moveToNext()) {
+                    val localeStr = it.getString(localeIndex)
+                    if (localeStr == null) {
+                        retList.add(null)
+                    } else {
+                        retList.add(FlorisLocale.fromTag(localeStr))
+                    }
+                }
+                retList.toList()
             }
-            cursor.close()
-            return retList.toList()
         }
 
         private fun queryResolver(selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): List<UserDictionaryEntry> {

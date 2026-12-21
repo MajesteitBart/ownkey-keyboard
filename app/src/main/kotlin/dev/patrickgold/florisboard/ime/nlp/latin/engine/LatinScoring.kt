@@ -72,6 +72,12 @@ internal interface LatinScoringHooks {
     fun isBlockedByUserPreference(normalizedWord: String): Boolean
     suspend fun personalContinuationScore(previousWord: String, candidateWord: String): Double
 
+    /**
+     * Snapshot of all learned continuation scores following [previousWord], or null if this hook only supports
+     * per-word [personalContinuationScore] queries. Allows single-pass scoring in [NgramLatinScorer].
+     */
+    suspend fun personalContinuationsAfter(previousWord: String): Map<String, Double>? = null
+
     /** How often the user typed [normalizedWord] and kept it; 0 when unknown. Must not block. */
     fun timesTyped(normalizedWord: String): Int = 0
 

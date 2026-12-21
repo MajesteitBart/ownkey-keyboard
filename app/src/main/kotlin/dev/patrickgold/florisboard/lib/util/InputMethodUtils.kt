@@ -28,6 +28,9 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.patrickgold.florisboard.BuildConfig
 import dev.patrickgold.florisboard.lib.devtools.flogDebug
 import kotlinx.coroutines.delay
@@ -73,7 +76,7 @@ object InputMethodUtils {
         foregroundOnly: Boolean = false,
     ): State<Boolean> {
         return if (AndroidVersion.ATLEAST_API34_U) {
-            timedObserveIsFlorisBoardEnabled()
+            timedObserveIsFlorisBoardEnabled(context = context, foregroundOnly = foregroundOnly)
         } else {
             AndroidSettings.Secure.observeAsState(
                 key = Settings.Secure.ENABLED_INPUT_METHODS,
@@ -89,7 +92,7 @@ object InputMethodUtils {
         foregroundOnly: Boolean = false,
     ): State<Boolean> {
         return if (AndroidVersion.ATLEAST_API34_U) {
-            timedObserveIsFlorisBoardSelected()
+            timedObserveIsFlorisBoardSelected(context = context, foregroundOnly = foregroundOnly)
         } else {
             AndroidSettings.Secure.observeAsState(
                 key = Settings.Secure.DEFAULT_INPUT_METHOD,
@@ -131,13 +134,27 @@ object InputMethodUtils {
 
     @RequiresApi(api = 34)
     @Composable
-    private fun timedObserveIsFlorisBoardEnabled(): State<Boolean> {
-        val state = remember { mutableStateOf(false) }
-        val context = LocalContext.current
-        LaunchedEffect(Unit) {
-            while (true) {
-                state.value = isFlorisboardEnabled(context)
-                delay(TIMED_QUERY_DELAY)
+    private fun timedObserveIsFlorisBoardEnabled(
+        context: Context,
+        foregroundOnly: Boolean,
+    ): State<Boolean> {
+        val state = remember(context) { mutableStateOf(isFlorisboardEnabled(context)) }
+        val lifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(context, lifecycleOwner, foregroundOnly) {
+            suspend fun poll() {
+                while (true) {
+                    state.value = isFlorisboardEnabled(context)
+                    delay(TIMED_QUERY_DELAY)
+                }
+            }
+            if (foregroundOnly) {
+                // STARTED keeps updating while the system IME picker dialog sits over the activity,
+                // and stops polling once the activity leaves the foreground (ON_STOP).
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    poll()
+                }
+            } else {
+                poll()
             }
         }
         return state
@@ -145,13 +162,25 @@ object InputMethodUtils {
 
     @RequiresApi(api = 34)
     @Composable
-    private fun timedObserveIsFlorisBoardSelected(): State<Boolean> {
-        val state = remember { mutableStateOf(false) }
-        val context = LocalContext.current
-        LaunchedEffect(Unit) {
-            while (true) {
-                state.value = isFlorisboardSelected(context)
-                delay(TIMED_QUERY_DELAY)
+    private fun timedObserveIsFlorisBoardSelected(
+        context: Context,
+        foregroundOnly: Boolean,
+    ): State<Boolean> {
+        val state = remember(context) { mutableStateOf(isFlorisboardSelected(context)) }
+        val lifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(context, lifecycleOwner, foregroundOnly) {
+            suspend fun poll() {
+                while (true) {
+                    state.value = isFlorisboardSelected(context)
+                    delay(TIMED_QUERY_DELAY)
+                }
+            }
+            if (foregroundOnly) {
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    poll()
+                }
+            } else {
+                poll()
             }
         }
         return state

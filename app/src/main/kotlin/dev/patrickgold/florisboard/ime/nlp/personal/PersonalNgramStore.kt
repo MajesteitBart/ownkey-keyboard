@@ -56,6 +56,8 @@ class PersonalNgramModel(
     }
 
     private val bigrams = HashMap<String, Int>()
+    private val continuationsByPrev = HashMap<String, HashMap<String, Int>>()
+    private val cachedContinuationScores = HashMap<String, Map<String, Double>>()
     private val trigrams = HashMap<String, Int>()
 
     /** How often each word was typed and kept (only while autocorrect was on). Stored next to the pairs. */
@@ -80,7 +82,11 @@ class PersonalNgramModel(
         if (!isLearnableWord(word) || !isLearnableWord(prev1)) return
 
         bigrams.merge(prev1 + KEY_SEPARATOR + word, 1, Int::plus)
-        evictIfNecessary(bigrams, maxBigrams)
+        continuationsByPrev.getOrPut(prev1) { HashMap() }.merge(word, 1, Int::plus)
+        cachedContinuationScores.remove(prev1)
+        if (evictIfNecessary(bigrams, maxBigrams)) {
+            rebuildContinuationsIndex()
+        }
 
         val prev2 = tokens.getOrNull(tokens.size - 3)
         if (prev2 != null && isLearnableWord(prev2)) {
@@ -96,12 +102,8 @@ class PersonalNgramModel(
     fun predictNext(prev2: String?, prev1: String, limit: Int): List<PersonalPrediction> {
         if (limit <= 0 || prev1.isBlank()) return emptyList()
         val scores = HashMap<String, Int>()
-        val bigramPrefix = prev1 + KEY_SEPARATOR
-        for ((key, count) in bigrams) {
-            if (key.startsWith(bigramPrefix)) {
-                val word = key.substring(bigramPrefix.length)
-                scores.merge(word, count, Int::plus)
-            }
+        continuationsByPrev[prev1]?.forEach { (word, count) ->
+            scores.merge(word, count, Int::plus)
         }
         if (prev2 != null && prev2.isNotBlank()) {
             val trigramPrefix = prev2 + KEY_SEPARATOR + prev1 + KEY_SEPARATOR
@@ -124,8 +126,25 @@ class PersonalNgramModel(
      */
     fun continuationScore(prev1: String, word: String): Double {
         if (prev1.isBlank() || word.isBlank()) return 0.0
-        val count = bigrams[prev1 + KEY_SEPARATOR + word] ?: return 0.0
+        val count = continuationsByPrev[prev1]?.get(word) ?: return 0.0
         return count.toDouble() / (2.0 + count.toDouble())
+    }
+
+    /**
+     * Returns an immutable cached snapshot of all learned continuation scores following [prev1], or [emptyMap] when
+     * none exist. Rebuilt lazily only after [prev1] changes, avoiding per-keystroke map allocations.
+     */
+    fun continuationsAfter(prev1: String): Map<String, Double> {
+        if (prev1.isBlank()) return emptyMap()
+        cachedContinuationScores[prev1]?.let { return it }
+        val followers = continuationsByPrev[prev1] ?: return emptyMap()
+        if (followers.isEmpty()) return emptyMap()
+        val result = HashMap<String, Double>(followers.size * 2)
+        for ((word, count) in followers) {
+            result[word] = count.toDouble() / (2.0 + count.toDouble())
+        }
+        cachedContinuationScores[prev1] = result
+        return result
     }
 
     /** How often [word] was typed and kept, as far as this model remembers. */
@@ -141,6 +160,7 @@ class PersonalNgramModel(
         bigrams.putAll(bigramData)
         trigrams.putAll(trigramData)
         evictIfNecessary(bigrams, maxBigrams)
+        rebuildContinuationsIndex()
         evictIfNecessary(trigrams, maxTrigrams)
         // Not rebuilt from the pairs: those also hold words typed while autocorrect was off.
         wordCounts.clear()
@@ -150,8 +170,22 @@ class PersonalNgramModel(
 
     fun clear() {
         bigrams.clear()
+        continuationsByPrev.clear()
+        cachedContinuationScores.clear()
         trigrams.clear()
         wordCounts.clear()
+    }
+
+    private fun rebuildContinuationsIndex() {
+        continuationsByPrev.clear()
+        cachedContinuationScores.clear()
+        for ((key, count) in bigrams) {
+            val split = key.indexOf(KEY_SEPARATOR)
+            if (split <= 0 || split + 1 >= key.length) continue
+            val prev1 = key.substring(0, split)
+            val word = key.substring(split + 1)
+            continuationsByPrev.getOrPut(prev1) { HashMap() }[word] = count
+        }
     }
 
     private fun isLearnableWord(word: String): Boolean {
@@ -159,14 +193,15 @@ class PersonalNgramModel(
         return word.all { it.isLetter() || it == '\'' || it == '-' }
     }
 
-    private fun evictIfNecessary(map: HashMap<String, Int>, maxSize: Int) {
-        if (map.size <= (maxSize * EVICTION_HEADROOM_FACTOR).toInt()) return
+    private fun evictIfNecessary(map: HashMap<String, Int>, maxSize: Int): Boolean {
+        if (map.size <= (maxSize * EVICTION_HEADROOM_FACTOR).toInt()) return false
         val keep = map.entries
             .sortedByDescending { it.value }
             .take(maxSize)
         val retained = keep.associate { it.key to it.value }
         map.clear()
         map.putAll(retained)
+        return true
     }
 }
 
@@ -177,7 +212,8 @@ class PersonalNgramModel(
 class PersonalNgramStore(context: Context) {
     companion object {
         private const val FILE_NAME = "personal_ngrams_v1.json"
-        private const val SAVE_DEBOUNCE_MS = 5000L
+        private const val SAVE_DEBOUNCE_MS = 10_000L
+        private const val MAX_SAVE_DEFER_MS = 30_000L
     }
 
     @Serializable
@@ -200,6 +236,7 @@ class PersonalNgramStore(context: Context) {
     private val models = HashMap<String, PersonalNgramModel>()
     private var isLoaded = false
     private var pendingSaveJob: Job? = null
+    private var dirtySinceMs: Long = 0L
 
     /** With [countWord] off, the word pairs are learned but the word does not count as typed and kept. */
     suspend fun learn(language: String, tokens: List<String>, countWord: Boolean = true) {
@@ -221,6 +258,26 @@ class PersonalNgramStore(context: Context) {
         mutex.withLock {
             ensureLoadedLocked()
             return modelForLocked(language).continuationScore(prev1, word)
+        }
+    }
+
+    suspend fun continuationsAfter(language: String, prev1: String): Map<String, Double> {
+        mutex.withLock {
+            ensureLoadedLocked()
+            return modelForLocked(language).continuationsAfter(prev1)
+        }
+    }
+
+    /**
+     * Like [continuationsAfter], but never waits and never loads from disk. Safe to call on the main thread.
+     */
+    fun continuationsAfterIfLoaded(language: String, prev1: String): Map<String, Double> {
+        if (!mutex.tryLock()) return emptyMap()
+        try {
+            if (!isLoaded) return emptyMap()
+            return models[language.lowercase()]?.continuationsAfter(prev1) ?: emptyMap()
+        } finally {
+            mutex.unlock()
         }
     }
 
@@ -259,6 +316,7 @@ class PersonalNgramStore(context: Context) {
             isLoaded = true
             pendingSaveJob?.cancel()
             pendingSaveJob = null
+            dirtySinceMs = 0L
             try {
                 file.delete()
             } catch (e: Exception) {
@@ -286,15 +344,20 @@ class PersonalNgramStore(context: Context) {
     }
 
     private fun scheduleSaveLocked() {
-        if (pendingSaveJob?.isActive == true) return
+        val nowMs = System.nanoTime() / 1_000_000L
+        if (dirtySinceMs == 0L) dirtySinceMs = nowMs
+        val maxRemainingMs = (dirtySinceMs + MAX_SAVE_DEFER_MS - nowMs).coerceAtLeast(0L)
+        val delayMs = minOf(SAVE_DEBOUNCE_MS, maxRemainingMs)
+        pendingSaveJob?.cancel()
         pendingSaveJob = scope.launch {
-            delay(SAVE_DEBOUNCE_MS)
+            delay(delayMs)
             saveNow()
         }
     }
 
     private suspend fun saveNow() {
         val data = mutex.withLock {
+            dirtySinceMs = 0L
             NgramFileData(
                 languages = models.mapValues { (_, model) ->
                     LanguageNgramData(

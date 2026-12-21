@@ -1113,6 +1113,11 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 return personalNgramStore.continuationScore(language, previousWord, candidateWord)
             }
 
+            override suspend fun personalContinuationsAfter(previousWord: String): Map<String, Double> {
+                if (isPrivateSession) return emptyMap()
+                return personalNgramStore.continuationsAfter(language, previousWord)
+            }
+
             override fun timesTyped(normalizedWord: String): Int {
                 return personalNgramStore.timesTypedIfLoaded(language, normalizedWord)
             }
@@ -1136,6 +1141,10 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
 
             override suspend fun personalContinuationScore(previousWord: String, candidateWord: String): Double {
                 return personalNgramStore.continuationScoreIfLoaded(language, previousWord, candidateWord)
+            }
+
+            override suspend fun personalContinuationsAfter(previousWord: String): Map<String, Double> {
+                return personalNgramStore.continuationsAfterIfLoaded(language, previousWord)
             }
 
             override fun timesTyped(normalizedWord: String): Int {

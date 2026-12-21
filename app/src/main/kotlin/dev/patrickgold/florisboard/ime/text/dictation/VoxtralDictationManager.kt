@@ -251,18 +251,7 @@ class VoxtralDictationManager(
                 syncRecordingSession(lease)
                 _stateFlow.value = DictationState.LISTENING
                 insertionListener?.onDictationStarted()
-                if (session.backend == TranscriptionBackend.ORUKEET) {
-                    // Live dictation decodes a few seconds at a time, so only a safety limit remains.
-                    autoStopJob = scope.launch {
-                        while (lease.isCurrent && _stateFlow.value in setOf(DictationState.LISTENING, DictationState.PAUSED)) {
-                            if ((lease.state?.elapsedMs(System.currentTimeMillis()) ?: 0) >= LIVE_SAFETY_LIMIT_MS) {
-                                appContext.showShortToastSync(appContext.getString(dev.patrickgold.florisboard.R.string.orukeet__live_limit))
-                                stopAndInsertTranscript(); break
-                            }
-                            delay(100)
-                        }
-                    }
-                }
+                scheduleAutoStop(lease, session.backend)
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 acquired?.cancel(); snapshot?.close(); throw cancel
             } catch (_: Exception) {
@@ -404,9 +393,27 @@ class VoxtralDictationManager(
         }
     }
 
+    private fun scheduleAutoStop(lease: AudioSessionLease, backend: TranscriptionBackend?) {
+        autoStopJob?.cancel()
+        autoStopJob = null
+        if (backend != TranscriptionBackend.ORUKEET) return
+        val remainingMs = (LIVE_SAFETY_LIMIT_MS - (lease.state?.elapsedMs(System.currentTimeMillis()) ?: 0L))
+            .coerceAtLeast(0L)
+        // Live dictation decodes a few seconds at a time, so only a one-shot safety limit remains.
+        autoStopJob = scope.launch {
+            delay(remainingMs)
+            if (lease.isCurrent && _stateFlow.value == DictationState.LISTENING) {
+                appContext.showShortToastSync(appContext.getString(dev.patrickgold.florisboard.R.string.orukeet__live_limit))
+                stopAndInsertTranscript()
+            }
+        }
+    }
+
     private fun pauseListening() {
         val lease = activeLease ?: return
         if (lease.pause()) {
+            autoStopJob?.cancel()
+            autoStopJob = null
             feedbackController.pause(lease.sessionId)
             syncRecordingSession(lease)
             _stateFlow.value = DictationState.PAUSED
@@ -421,6 +428,7 @@ class VoxtralDictationManager(
             feedbackController.resume(lease.sessionId)
             syncRecordingSession(lease)
             _stateFlow.value = DictationState.LISTENING
+            scheduleAutoStop(lease, activeSession?.backend)
         } else {
             appContext.showShortToastSync(dev.patrickgold.florisboard.R.string.ime__dictation__resume_failed)
         }

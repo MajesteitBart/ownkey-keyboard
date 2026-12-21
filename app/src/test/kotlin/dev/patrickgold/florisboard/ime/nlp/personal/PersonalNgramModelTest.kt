@@ -139,4 +139,33 @@ class PersonalNgramModelTest : FunSpec({
         restored.clear()
         restored.timesTyped("bart") shouldBe 0
     }
+
+    test("continuationsAfter reflects learn, restore, eviction, and clear") {
+        val model = PersonalNgramModel(maxBigrams = 2, maxTrigrams = 2)
+        model.learn(listOf("kind", "regards"))
+        model.learn(listOf("kind", "regards"))
+        model.learn(listOf("kind", "wishes"))
+
+        val afterKind = model.continuationsAfter("kind")
+        afterKind.keys shouldBe setOf("regards", "wishes")
+        afterKind["regards"]!! shouldBe model.continuationScore("kind", "regards")
+        afterKind["wishes"]!! shouldBe model.continuationScore("kind", "wishes")
+        model.continuationsAfter("unknown") shouldBe emptyMap()
+
+        val restored = PersonalNgramModel(maxBigrams = 2, maxTrigrams = 2)
+        restored.restore(model.snapshotBigrams(), model.snapshotTrigrams(), model.snapshotWordCounts())
+        restored.continuationsAfter("kind") shouldBe afterKind
+
+        // Trigger bigram eviction and verify continuations index matches the ground-truth bigram snapshot.
+        restored.learn(listOf("alpha", "one"))
+        restored.learn(listOf("beta", "two"))
+        val expectedAfterKind = restored.snapshotBigrams()
+            .filterKeys { it.startsWith("kind ") }
+            .entries
+            .associate { (pair, count) -> pair.removePrefix("kind ") to count.toDouble() / (2.0 + count.toDouble()) }
+        restored.continuationsAfter("kind") shouldBe expectedAfterKind
+
+        restored.clear()
+        restored.continuationsAfter("kind") shouldBe emptyMap()
+    }
 })

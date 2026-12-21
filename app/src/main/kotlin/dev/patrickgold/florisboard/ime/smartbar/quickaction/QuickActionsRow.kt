@@ -36,6 +36,7 @@ import dev.patrickgold.florisboard.ime.smartbar.SmartbarLayout
 import dev.patrickgold.florisboard.ime.text.keyboard.TextKeyData
 import dev.patrickgold.florisboard.ime.theme.FlorisImeUi
 import dev.patrickgold.florisboard.keyboardManager
+import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import org.florisboard.lib.snygg.ui.SnyggRow
 
@@ -58,12 +59,13 @@ fun QuickActionsRow(
     val prefs by FlorisPreferenceStore
     val context = LocalContext.current
     val keyboardManager by context.keyboardManager()
+    val nlpManager by context.nlpManager()
 
     val flipToggles by prefs.smartbar.flipToggles.collectAsState()
     val evaluator by keyboardManager.activeSmartbarEvaluator.collectAsState()
     val smartbarLayout by prefs.smartbar.layout.collectAsState()
     val actionArrangement by prefs.smartbar.actionArrangement.collectAsState()
-    val sharedActionsExpanded by prefs.smartbar.sharedActionsExpanded.collectAsState()
+    val sharedActionsExpanded by nlpManager.sharedActionsExpandedFlow.collectAsState()
 
     val dynamicActions = remember(smartbarLayout, actionArrangement) {
         if (smartbarLayout == SmartbarLayout.ACTIONS_ONLY && actionArrangement.stickyAction != null) {

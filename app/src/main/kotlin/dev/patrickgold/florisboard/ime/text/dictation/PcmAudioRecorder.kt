@@ -55,6 +55,7 @@ class PcmAudioRecorder(
     private var record: AudioRecord? = null
     private var output: FileOutputStream? = null
     private var thread: Thread? = null
+    private val pauseLock = Object()
     @Volatile private var running = false
     @Volatile private var paused = false
 
@@ -133,7 +134,7 @@ class PcmAudioRecorder(
             val started = System.nanoTime()
             var chunks = 0L
             while (running) {
-                if (paused) { Thread.sleep(20); continue }
+                if (paused) { awaitUnpaused(); continue }
                 var loudest = 0
                 for (i in 0 until CHUNK) {
                     val value = if (position < samples.size) samples[position++].toInt() else 0
@@ -164,7 +165,7 @@ class PcmAudioRecorder(
         while (running) {
             val pausesBefore = pauses
             if (paused) {
-                Thread.sleep(20)
+                awaitUnpaused()
                 continue
             }
             val count = audio.read(samples, 0, CHUNK)
@@ -197,6 +198,24 @@ class PcmAudioRecorder(
         }
     }
 
+    private fun awaitUnpaused() {
+        synchronized(pauseLock) {
+            while (running && paused) {
+                try {
+                    pauseLock.wait()
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun wakeCaptureThread() {
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
+    }
+
     private fun fail() {
         failed = true
         onFailure?.invoke()
@@ -220,6 +239,7 @@ class PcmAudioRecorder(
         pausedDurationMs += (nowMs() - pausedAt).coerceAtLeast(0L)
         pausedAtMs = null
         paused = false
+        wakeCaptureThread()
         return true
     }
 
@@ -264,6 +284,8 @@ class PcmAudioRecorder(
     /** Resets the recorder at once and returns what may block: stopping capture and closing the file. */
     private fun detach(stopNow: Boolean = false): () -> Unit {
         running = false
+        paused = false
+        wakeCaptureThread()
         val audio = record
         if (stopNow) runCatching { audio?.stop() }
         val capture = thread

@@ -52,9 +52,14 @@
         <receiver android:name=".ime.text.dictation.offline.CancelModelDownloadReceiver" android:exported="false"/>
         <service android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync" tools:node="merge"/>
-        <provider android:name="androidx.startup.InitializationProvider"
-            android:authorities="${applicationId}.androidx-startup" tools:node="merge">
+        <!-- Disable default WorkManager and EmojiCompat startup initializers -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
             <meta-data android:name="androidx.work.WorkManagerInitializer" tools:node="remove"/>
+            <meta-data android:name="androidx.emoji2.text.EmojiCompatInitializer" tools:node="remove"/>
         </provider>
 
         <!-- IME service -->
@@ -167,17 +172,6 @@
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"/>
-        </provider>
-
-        <!-- Disable default EmojiCompat initializer -->
-        <provider
-            android:name="androidx.startup.InitializationProvider"
-            android:authorities="${applicationId}.androidx-startup"
-            android:exported="false"
-            tools:node="merge">
-            <meta-data
-                android:name="androidx.emoji2.text.EmojiCompatInitializer"
-                tools:node="remove"/>
         </provider>
 
     </application>

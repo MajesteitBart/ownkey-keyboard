@@ -54,13 +54,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -415,11 +415,16 @@ private fun TextKeyButton(
     debugShowTouchBoundaries: Boolean,
     showVoiceRecordingIndicator: Boolean,
 ) = with(LocalDensity.current) {
-    val attributes = mapOf(
-        FlorisImeUi.Attr.Code to key.computedData.code,
-        FlorisImeUi.Attr.Mode to evaluator.keyboard.mode.toString(),
-        FlorisImeUi.Attr.ShiftState to evaluator.state.inputShiftState.toString(),
-    )
+    val code = key.computedData.code
+    val keyboardMode = evaluator.keyboard.mode
+    val shiftState = evaluator.state.inputShiftState
+    val attributes = remember(code, keyboardMode, shiftState) {
+        mapOf(
+            FlorisImeUi.Attr.Code to code,
+            FlorisImeUi.Attr.Mode to keyboardMode.toString(),
+            FlorisImeUi.Attr.ShiftState to shiftState.toString(),
+        )
+    }
     val selector = when {
         !key.isEnabled -> SnyggSelector.DISABLED
         key.isPressed -> SnyggSelector.PRESSED
@@ -512,22 +517,23 @@ private fun BlinkingRecordingDot(modifier: Modifier = Modifier) {
     // still carried by the space-bar language cue and the smartbar row's status text.
     val reducedMotion = rememberReducedMotion()
     val blinkAlpha = if (reducedMotion) {
-        1f
+        null
     } else {
-        rememberInfiniteTransition().animateFloat(
+        rememberInfiniteTransition(label = "voiceRecordingDot").animateFloat(
             initialValue = 1f,
             targetValue = 0.2f,
             animationSpec = infiniteRepeatable(
                 animation = tween(durationMillis = 650),
                 repeatMode = RepeatMode.Reverse,
             ),
-        ).value
+            label = "voiceRecordingDotAlpha",
+        )
     }
 
     Box(
         modifier = modifier
             .size(8.dp)
-            .alpha(blinkAlpha)
+            .graphicsLayer { alpha = blinkAlpha?.value ?: 1f }
             .background(rememberKeyboardAccent().color, CircleShape),
     )
 }

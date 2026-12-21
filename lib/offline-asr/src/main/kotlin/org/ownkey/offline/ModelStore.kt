@@ -3,7 +3,9 @@ package org.ownkey.offline
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.currentCoroutineContext
@@ -28,7 +30,7 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
 
     suspend fun reconcile() {
         root.mkdirs()
-        val valid = catalog.filter { verifyDirectory(modelDirectory(it.id), it) }.map { it.id }.toSet()
+        val valid = catalog.filter { verifyDirectoryOrStamp(modelDirectory(it.id), it) }.map { it.id }.toSet()
         val stored = runCatching { pointer.readText().trim() }.getOrNull()
         synchronized(lock) {
             verified.clear(); verified.addAll(valid)
@@ -38,7 +40,17 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
     }
 
     suspend fun verify(id: String): Boolean {
-        val valid = verifyDirectory(modelDirectory(id), release(id))
+        val release = release(id)
+        val directory = modelDirectory(id)
+        val valid = verifyDirectory(directory, release)
+        if (valid) {
+            writeVerificationStamp(directory, release)
+        } else if (isSafeDirectory(directory)) {
+            val stamp = stampFile(directory)
+            if (!Files.isSymbolicLink(stamp.toPath())) {
+                runCatching { stamp.delete() }
+            }
+        }
         synchronized(lock) {
             if (valid) verified.add(id) else {
                 verified.remove(id)
@@ -49,6 +61,24 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
     }
 
     suspend fun verifyDirectory(directory: File, release: ModelRelease): Boolean {
+        if (!isSafeDirectory(directory)) return false
+        return release.files.all { matches(File(directory, it.name), it) }
+    }
+
+    /**
+     * Cold-start fast path for [reconcile]: if every file passes symlink, path, size, mtime, and
+     * file-key checks against the stamp written after full SHA-256 verification, skip re-hashing
+     * 670+ MB from flash. Any missing or mismatched stamp falls back to full SHA-256 verification.
+     */
+    private suspend fun verifyDirectoryOrStamp(directory: File, release: ModelRelease): Boolean {
+        if (!isSafeDirectory(directory)) return false
+        if (matchesVerificationStamp(directory, release)) return true
+        val valid = release.files.all { matches(File(directory, it.name), it) }
+        if (valid) writeVerificationStamp(directory, release)
+        return valid
+    }
+
+    private fun isSafeDirectory(directory: File): Boolean {
         if (!directory.isDirectory) return false
         val rootPath = root.toPath().toAbsolutePath().normalize()
         var path = directory.toPath().toAbsolutePath().normalize()
@@ -57,7 +87,46 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
             if (Files.isSymbolicLink(path)) return false
             path = path.parent ?: break
         }
-        return release.files.all { matches(File(directory, it.name), it) }
+        return true
+    }
+
+    private fun stampFile(directory: File): File = File(directory, VERIFIED_STAMP)
+
+    private fun fileStampLine(file: File, expected: ModelFile): String? {
+        return try {
+            val path = file.toPath()
+            if (Files.isSymbolicLink(path) || !file.isFile || file.length() != expected.bytes ||
+                file.canonicalFile != File(file.parentFile!!.canonicalFile, file.name)
+            ) return null
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            if (!attrs.isRegularFile || attrs.size() != expected.bytes) return null
+            val mtime = attrs.lastModifiedTime().toInstant()
+            val key = attrs.fileKey()?.toString().orEmpty().replace('\t', '_').replace('\n', '_')
+            "${expected.name}\t${expected.bytes}\t${expected.sha256}\t${mtime.epochSecond}:${mtime.nano}\t$key"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun matchesVerificationStamp(directory: File, release: ModelRelease): Boolean {
+        val stamp = stampFile(directory)
+        if (Files.isSymbolicLink(stamp.toPath()) || !stamp.isFile) return false
+        val recorded = runCatching { stamp.readLines() }.getOrNull() ?: return false
+        val expectedFiles = release.files.sortedBy { it.name }
+        if (recorded.size != expectedFiles.size) return false
+        for (index in expectedFiles.indices) {
+            val expected = expectedFiles[index]
+            val current = fileStampLine(File(directory, expected.name), expected) ?: return false
+            if (recorded[index] != current) return false
+        }
+        return true
+    }
+
+    private fun writeVerificationStamp(directory: File, release: ModelRelease) {
+        val lines = release.files.sortedBy { it.name }.map { expected ->
+            fileStampLine(File(directory, expected.name), expected) ?: return
+        }
+        runCatching { atomicWrite(stampFile(directory), lines.joinToString("\n") + "\n") }
     }
 
     suspend fun matches(file: File, expected: ModelFile): Boolean {
@@ -88,6 +157,7 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
             if (destination.exists() && !destination.deleteRecursively()) throw LocalAsrException(LocalAsrFailure.DOWNLOAD)
             destination.parentFile!!.mkdirs()
             if (!staging.renameTo(destination)) throw LocalAsrException(LocalAsrFailure.DOWNLOAD)
+            writeVerificationStamp(destination, release)
             verified.add(id)
         }
     }
@@ -125,6 +195,8 @@ class ModelStore(val root: File, val catalog: List<ModelRelease> = ModelCatalog.
     }
 
     companion object {
+        private const val VERIFIED_STAMP = ".verified"
+
         fun atomicWrite(file: File, text: String) {
             file.parentFile?.mkdirs()
             val partial = File(file.path + ".new")

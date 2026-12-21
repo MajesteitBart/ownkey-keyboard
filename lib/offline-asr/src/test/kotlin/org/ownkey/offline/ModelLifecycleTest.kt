@@ -182,6 +182,63 @@ class ModelLifecycleTest {
         } finally { outside.deleteRecursively() }
     }
 
+    @Test fun `reconcile uses verification stamp on cold start and rejects tampering or symlinked stamps`() = fixture { store, root ->
+        install(store); store.commit("test-v1")
+        val dir = store.modelDirectory("test-v1")
+        val stamp = File(dir, ".verified")
+        assertTrue(stamp.isFile)
+
+        // Warm cold start with a valid stamp uses the fast path and does not rewrite the stamp file.
+        val pinnedStampMtime = java.nio.file.attribute.FileTime.fromMillis(1_700_000_000_000L)
+        Files.setLastModifiedTime(stamp.toPath(), pinnedStampMtime)
+        val fastStart = ModelStore(root, store.catalog)
+        fastStart.reconcile()
+        assertEquals("test-v1", fastStart.currentId)
+        assertEquals(pinnedStampMtime, Files.getLastModifiedTime(stamp.toPath()))
+
+        // Removing the stamp (upgrade from an older build) falls back to full SHA-256 and recreates it.
+        assertTrue(stamp.delete())
+        val upgraded = ModelStore(root, store.catalog)
+        upgraded.reconcile()
+        assertEquals("test-v1", upgraded.currentId)
+        assertTrue(stamp.isFile)
+
+        // Symlinked stamp cannot short-circuit verification: even with matching size/mtime, tampering fails SHA-256.
+        val modelFile = File(dir, entry().name)
+        val originalMtime = Files.getLastModifiedTime(modelFile.toPath())
+        val outsideStamp = File(root, "outside-stamp").apply { writeText(stamp.readText()) }
+        assertTrue(stamp.delete())
+        Files.createSymbolicLink(stamp.toPath(), outsideStamp.toPath())
+        modelFile.writeBytes(ByteArray(payload.size))
+        Files.setLastModifiedTime(modelFile.toPath(), originalMtime)
+        val symlinked = ModelStore(root, store.catalog)
+        symlinked.reconcile()
+        assertNull(symlinked.currentId)
+
+        // Restore valid payload and verify explicit verify() catches same-size tampering and invalidates the stamp.
+        modelFile.writeBytes(payload)
+        upgraded.reconcile()
+        assertEquals("test-v1", upgraded.currentId)
+        assertTrue(stamp.isFile && !Files.isSymbolicLink(stamp.toPath()))
+        modelFile.writeBytes(ByteArray(payload.size))
+        assertFalse(upgraded.verify("test-v1"))
+        assertNull(upgraded.currentId)
+        assertFalse(stamp.exists())
+
+        // A symlinked model directory must never let verify() delete a .verified file outside the model root.
+        val outsideDir = Files.createTempDirectory("ownkey-outside-verify").toFile()
+        try {
+            val outsideVerified = File(outsideDir, ".verified").apply { writeText("keep") }
+            assertTrue(dir.deleteRecursively())
+            Files.createSymbolicLink(dir.toPath(), outsideDir.toPath())
+            assertFalse(upgraded.verify("test-v1"))
+            assertTrue(outsideVerified.isFile)
+        } finally {
+            Files.deleteIfExists(dir.toPath())
+            outsideDir.deleteRecursively()
+        }
+    }
+
     @Test fun `unknown or unsafe model metadata is rejected`() {
         assertFailsWith<IllegalArgumentException> { ModelFile("encoder.part", 1, "0".repeat(64)) }
         assertFailsWith<IllegalArgumentException> { ModelFile("encoder.etag", 1, "0".repeat(64)) }

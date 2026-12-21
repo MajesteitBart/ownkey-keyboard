@@ -186,14 +186,14 @@ fun MicButtonFace(
 private fun TranscribingRing(size: Dp, track: Color, arc: Color) {
     // Under reduced motion the arc still marks transcribing, but it stays put.
     val angle = if (rememberReducedMotion()) {
-        -90f
+        null
     } else {
         rememberInfiniteTransition(label = "micTranscribing").animateFloat(
             initialValue = -90f,
             targetValue = 270f,
             animationSpec = infiniteRepeatable(animation = tween(durationMillis = 900, easing = LinearEasing)),
             label = "micTranscribingAngle",
-        ).value
+        )
     }
     Canvas(Modifier.size(size)) {
         val diameter = this.size.minDimension
@@ -202,7 +202,7 @@ private fun TranscribingRing(size: Dp, track: Color, arc: Color) {
         drawCircle(color = track.copy(alpha = 0.1f), radius = radius, style = Stroke(width = stroke))
         drawArc(
             color = arc,
-            startAngle = angle,
+            startAngle = angle?.value ?: -90f,
             sweepAngle = 90f,
             useCenter = false,
             topLeft = Offset(center.x - radius, center.y - radius),
