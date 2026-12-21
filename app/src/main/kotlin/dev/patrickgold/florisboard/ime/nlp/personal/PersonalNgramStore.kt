@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.Collections
 
 /**
  * Result entry of a next-word prediction query against the personal n-gram model.
@@ -56,9 +57,10 @@ class PersonalNgramModel(
     }
 
     private val bigrams = HashMap<String, Int>()
-    private val continuationsByPrev = HashMap<String, HashMap<String, Int>>()
-    private val cachedContinuationScores = HashMap<String, Map<String, Double>>()
     private val trigrams = HashMap<String, Int>()
+    private val bigramsByPrev = HashMap<String, HashMap<String, Int>>()
+    private val trigramsByPrev = HashMap<String, HashMap<String, Int>>()
+    private val cachedContinuationScores = HashMap<String, Map<String, Double>>()
 
     /** How often each word was typed and kept (only while autocorrect was on). Stored next to the pairs. */
     private val wordCounts = HashMap<String, Int>()
@@ -81,17 +83,21 @@ class PersonalNgramModel(
         val prev1 = tokens[tokens.size - 2]
         if (!isLearnableWord(word) || !isLearnableWord(prev1)) return
 
-        bigrams.merge(prev1 + KEY_SEPARATOR + word, 1, Int::plus)
-        continuationsByPrev.getOrPut(prev1) { HashMap() }.merge(word, 1, Int::plus)
+        val bigramCount = bigrams.merge(prev1 + KEY_SEPARATOR + word, 1, Int::plus)!!
+        bigramsByPrev.getOrPut(prev1) { HashMap() }[word] = bigramCount
         cachedContinuationScores.remove(prev1)
         if (evictIfNecessary(bigrams, maxBigrams)) {
-            rebuildContinuationsIndex()
+            rebuildBigramIndex()
         }
 
         val prev2 = tokens.getOrNull(tokens.size - 3)
         if (prev2 != null && isLearnableWord(prev2)) {
-            trigrams.merge(prev2 + KEY_SEPARATOR + prev1 + KEY_SEPARATOR + word, 1, Int::plus)
-            evictIfNecessary(trigrams, maxTrigrams)
+            val trigramPrev = prev2 + KEY_SEPARATOR + prev1
+            val trigramCount = trigrams.merge(trigramPrev + KEY_SEPARATOR + word, 1, Int::plus)!!
+            trigramsByPrev.getOrPut(trigramPrev) { HashMap() }[word] = trigramCount
+            if (evictIfNecessary(trigrams, maxTrigrams)) {
+                rebuildTrigramIndex()
+            }
         }
     }
 
@@ -101,18 +107,19 @@ class PersonalNgramModel(
      */
     fun predictNext(prev2: String?, prev1: String, limit: Int): List<PersonalPrediction> {
         if (limit <= 0 || prev1.isBlank()) return emptyList()
-        val scores = HashMap<String, Int>()
-        continuationsByPrev[prev1]?.forEach { (word, count) ->
+        val bigramSuccessors = bigramsByPrev[prev1]
+        val trigramSuccessors = if (!prev2.isNullOrBlank()) {
+            trigramsByPrev[prev2 + KEY_SEPARATOR + prev1]
+        } else {
+            null
+        }
+        if (bigramSuccessors.isNullOrEmpty() && trigramSuccessors.isNullOrEmpty()) return emptyList()
+        val scores = HashMap<String, Int>((bigramSuccessors?.size ?: 0) + (trigramSuccessors?.size ?: 0))
+        bigramSuccessors?.forEach { (word, count) ->
             scores.merge(word, count, Int::plus)
         }
-        if (prev2 != null && prev2.isNotBlank()) {
-            val trigramPrefix = prev2 + KEY_SEPARATOR + prev1 + KEY_SEPARATOR
-            for ((key, count) in trigrams) {
-                if (key.startsWith(trigramPrefix)) {
-                    val word = key.substring(trigramPrefix.length)
-                    scores.merge(word, count * 3, Int::plus)
-                }
-            }
+        trigramSuccessors?.forEach { (word, count) ->
+            scores.merge(word, count * 3, Int::plus)
         }
         return scores.entries
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
@@ -121,12 +128,20 @@ class PersonalNgramModel(
     }
 
     /**
+     * Returns true when any bigram continuation has been learned after [prev1]. O(1).
+     */
+    fun hasContinuationsAfter(prev1: String): Boolean {
+        if (prev1.isBlank()) return false
+        return !bigramsByPrev[prev1].isNullOrEmpty()
+    }
+
+    /**
      * Returns a score in [0.0, 1.0] expressing how strongly [word] has followed [prev1] in the user's
      * own typing. Used to context-boost current-word completion/correction candidates.
      */
     fun continuationScore(prev1: String, word: String): Double {
         if (prev1.isBlank() || word.isBlank()) return 0.0
-        val count = continuationsByPrev[prev1]?.get(word) ?: return 0.0
+        val count = bigramsByPrev[prev1]?.get(word) ?: return 0.0
         return count.toDouble() / (2.0 + count.toDouble())
     }
 
@@ -137,14 +152,15 @@ class PersonalNgramModel(
     fun continuationsAfter(prev1: String): Map<String, Double> {
         if (prev1.isBlank()) return emptyMap()
         cachedContinuationScores[prev1]?.let { return it }
-        val followers = continuationsByPrev[prev1] ?: return emptyMap()
+        val followers = bigramsByPrev[prev1] ?: return emptyMap()
         if (followers.isEmpty()) return emptyMap()
         val result = HashMap<String, Double>(followers.size * 2)
         for ((word, count) in followers) {
             result[word] = count.toDouble() / (2.0 + count.toDouble())
         }
-        cachedContinuationScores[prev1] = result
-        return result
+        val immutable = Collections.unmodifiableMap(result)
+        cachedContinuationScores[prev1] = immutable
+        return immutable
     }
 
     /** How often [word] was typed and kept, as far as this model remembers. */
@@ -160,8 +176,9 @@ class PersonalNgramModel(
         bigrams.putAll(bigramData)
         trigrams.putAll(trigramData)
         evictIfNecessary(bigrams, maxBigrams)
-        rebuildContinuationsIndex()
         evictIfNecessary(trigrams, maxTrigrams)
+        rebuildBigramIndex()
+        rebuildTrigramIndex()
         // Not rebuilt from the pairs: those also hold words typed while autocorrect was off.
         wordCounts.clear()
         wordCounts.putAll(wordCountData)
@@ -170,22 +187,11 @@ class PersonalNgramModel(
 
     fun clear() {
         bigrams.clear()
-        continuationsByPrev.clear()
-        cachedContinuationScores.clear()
         trigrams.clear()
-        wordCounts.clear()
-    }
-
-    private fun rebuildContinuationsIndex() {
-        continuationsByPrev.clear()
+        bigramsByPrev.clear()
+        trigramsByPrev.clear()
         cachedContinuationScores.clear()
-        for ((key, count) in bigrams) {
-            val split = key.indexOf(KEY_SEPARATOR)
-            if (split <= 0 || split + 1 >= key.length) continue
-            val prev1 = key.substring(0, split)
-            val word = key.substring(split + 1)
-            continuationsByPrev.getOrPut(prev1) { HashMap() }[word] = count
-        }
+        wordCounts.clear()
     }
 
     private fun isLearnableWord(word: String): Boolean {
@@ -202,6 +208,30 @@ class PersonalNgramModel(
         map.clear()
         map.putAll(retained)
         return true
+    }
+
+    private fun rebuildBigramIndex() {
+        bigramsByPrev.clear()
+        cachedContinuationScores.clear()
+        for ((key, count) in bigrams) {
+            val sep = key.indexOf(' ')
+            if (sep <= 0 || sep >= key.length - 1 || key.indexOf(' ', sep + 1) >= 0) continue
+            val prev1 = key.substring(0, sep)
+            val word = key.substring(sep + 1)
+            bigramsByPrev.getOrPut(prev1) { HashMap() }[word] = count
+        }
+    }
+
+    private fun rebuildTrigramIndex() {
+        trigramsByPrev.clear()
+        for ((key, count) in trigrams) {
+            val sep = key.lastIndexOf(' ')
+            val firstSep = key.indexOf(' ')
+            if (firstSep <= 0 || sep <= firstSep + 1 || sep >= key.length - 1) continue
+            val prev = key.substring(0, sep)
+            val word = key.substring(sep + 1)
+            trigramsByPrev.getOrPut(prev) { HashMap() }[word] = count
+        }
     }
 }
 
@@ -251,6 +281,25 @@ class PersonalNgramStore(context: Context) {
         mutex.withLock {
             ensureLoadedLocked()
             return modelForLocked(language).predictNext(prev2, prev1, limit)
+        }
+    }
+
+    suspend fun hasContinuationsAfter(language: String, prev1: String): Boolean {
+        if (prev1.isBlank()) return false
+        mutex.withLock {
+            ensureLoadedLocked()
+            return models[language.lowercase()]?.hasContinuationsAfter(prev1) ?: false
+        }
+    }
+
+    fun hasContinuationsAfterIfLoaded(language: String, prev1: String): Boolean {
+        if (prev1.isBlank()) return false
+        if (!mutex.tryLock()) return false
+        try {
+            if (!isLoaded) return false
+            return models[language.lowercase()]?.hasContinuationsAfter(prev1) ?: false
+        } finally {
+            mutex.unlock()
         }
     }
 

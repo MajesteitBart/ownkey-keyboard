@@ -78,6 +78,12 @@ internal interface LatinScoringHooks {
      */
     suspend fun personalContinuationsAfter(previousWord: String): Map<String, Double>? = null
 
+    /**
+     * False when [personalContinuationScore] is known to be 0.0 for every candidate after [previousWord], letting
+     * callers skip candidate-loop allocations and repeated store lookups.
+     */
+    suspend fun hasPersonalContinuationsAfter(previousWord: String): Boolean = true
+
     /** How often the user typed [normalizedWord] and kept it; 0 when unknown. Must not block. */
     fun timesTyped(normalizedWord: String): Int = 0
 

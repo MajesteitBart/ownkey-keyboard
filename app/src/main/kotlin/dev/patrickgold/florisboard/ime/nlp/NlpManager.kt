@@ -56,7 +56,6 @@ import org.florisboard.lib.kotlin.collectLatestIn
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.properties.Delegates
 
 private const val BLANK_STR_PATTERN = "^\\s*$"
 
@@ -88,11 +87,12 @@ class NlpManager(context: Context) {
     private val suggestionSequence = AtomicLong(0L)
     // The word whose autocorrection the user just undid, while the provider is being told.
     private val revertedAutocorrect = AtomicReference<RevertedAutocorrect?>(null)
+    // The running suggestion request, if any; a newer request, direct suggestion, or clear cancels it.
+    private val pendingSuggestJob = AtomicReference<Job?>(null)
     // The running right-context revision request, if any; a newer request or any edit cancels it.
     private val pendingWordRevision = AtomicReference<Job?>(null)
-    private var internalSuggestions by Delegates.observable(SystemClock.uptimeMillis() to listOf<SuggestionCandidate>()) { _, _, _ ->
-        scope.launch { assembleCandidates() }
-    }
+    // Guarded by [internalSuggestionsGuard]; keyed by strictly monotonic [suggestionSequence].
+    private var internalSuggestions: Pair<Long, List<SuggestionCandidate>> = 0L to emptyList()
 
     private val _activeCandidatesFlow = MutableStateFlow(listOf<SuggestionCandidate>())
     val activeCandidatesFlow = _activeCandidatesFlow.asStateFlow()
@@ -228,12 +228,13 @@ class NlpManager(context: Context) {
 
     fun suggest(subtype: Subtype, content: EditorContent) {
         val reqTime = SystemClock.uptimeMillis()
+        val reqSeq = suggestionSequence.incrementAndGet()
         val isPrivateSession = keyboardManager.activeState.isIncognitoMode
         val allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get()
         val request = wordSuggestionRequest(
-            content, subtype, isPrivateSession, allowPossiblyOffensive, suggestionSequence.incrementAndGet(),
+            content, subtype, isPrivateSession, allowPossiblyOffensive, reqSeq,
         )
-        scope.launch {
+        val job = scope.launch {
             val emojiSuggestions = when {
                 prefs.emoji.suggestionEnabled.get() -> {
                     emojiSuggestionProvider.suggest(
@@ -260,17 +261,24 @@ class NlpManager(context: Context) {
                     )
                 }
             }
-            internalSuggestionsGuard.withLock {
-                if (internalSuggestions.first < reqTime) {
+            val updated = internalSuggestionsGuard.withLock {
+                if (internalSuggestions.first < reqSeq) {
                     wordSuggestionBatch = WordSuggestionBatch(request, suggestions)
-                    internalSuggestions = reqTime to buildList {
+                    internalSuggestions = reqSeq to buildList {
                         addAll(emojiSuggestions)
                         addAll(suggestions)
                     }
+                    true
+                } else {
+                    false
                 }
+            }
+            if (updated) {
+                assembleCandidates()
             }
             TypingSpeedMetrics.recordSuggestionLatency(SystemClock.uptimeMillis() - reqTime)
         }
+        pendingSuggestJob.getAndSet(job)?.cancel()
     }
 
     /**
@@ -305,24 +313,28 @@ class NlpManager(context: Context) {
     }
 
     fun suggestDirectly(suggestions: List<SuggestionCandidate>) {
-        val reqTime = SystemClock.uptimeMillis()
+        pendingSuggestJob.getAndSet(null)?.cancel()
+        val reqSeq = suggestionSequence.incrementAndGet()
         // Under the lock, so a suggestion run that finishes meanwhile cannot put its batch back afterwards.
         runBlocking {
             internalSuggestionsGuard.withLock {
                 wordSuggestionBatch = WordSuggestionBatch.Empty
-                internalSuggestions = reqTime to suggestions
+                internalSuggestions = reqSeq to suggestions
             }
         }
+        scope.launch { assembleCandidates() }
     }
 
     fun clearSuggestions() {
-        val reqTime = SystemClock.uptimeMillis()
+        pendingSuggestJob.getAndSet(null)?.cancel()
+        val reqSeq = suggestionSequence.incrementAndGet()
         runBlocking {
             internalSuggestionsGuard.withLock {
                 wordSuggestionBatch = WordSuggestionBatch.Empty
-                internalSuggestions = reqTime to emptyList()
+                internalSuggestions = reqSeq to emptyList()
             }
         }
+        scope.launch { assembleCandidates() }
     }
 
     /** A word kept as typed on one subtype because the user just undid its autocorrection. */
@@ -479,31 +491,27 @@ class NlpManager(context: Context) {
         return runBlocking { getSuggestionProvider(subtype).getFrequencyForWord(subtype, word) }
     }
 
-    private fun assembleCandidates() {
-        runBlocking {
-            val candidates = when {
-                isSuggestionOn() -> {
-                    clipboardSuggestionProvider.suggest(
-                        subtype = Subtype.DEFAULT,
-                        content = editorInstance.activeContent,
-                        maxCandidateCount = 8,
-                        allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = keyboardManager.activeState.isIncognitoMode,
-                    ).ifEmpty {
-                        buildList {
-                            internalSuggestionsGuard.withLock {
-                                addAll(internalSuggestions.second)
-                            }
-                        }
+    private suspend fun assembleCandidates() {
+        val candidates = when {
+            isSuggestionOn() -> {
+                clipboardSuggestionProvider.suggest(
+                    subtype = Subtype.DEFAULT,
+                    content = editorInstance.activeContent,
+                    maxCandidateCount = 8,
+                    allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
+                    isPrivateSession = keyboardManager.activeState.isIncognitoMode,
+                ).ifEmpty {
+                    internalSuggestionsGuard.withLock {
+                        internalSuggestions.second
                     }
                 }
-                else -> emptyList()
             }
-            // Right after an autocorrection, the typed word comes first so one tap restores it.
-            val revert = if (isSuggestionOn()) keyboardManager.autocorrectRevertCandidate() else null
-            activeCandidates = if (revert != null) listOf(revert) + candidates.filter { it.text != revert.text } else candidates
-            autoExpandCollapseSmartbarActions(candidates, NlpInlineAutofill.suggestions.value)
+            else -> emptyList()
         }
+        // Right after an autocorrection, the typed word comes first so one tap restores it.
+        val revert = if (isSuggestionOn()) keyboardManager.autocorrectRevertCandidate() else null
+        activeCandidates = if (revert != null) listOf(revert) + candidates.filter { it.text != revert.text } else candidates
+        autoExpandCollapseSmartbarActions(candidates, NlpInlineAutofill.suggestions.value)
     }
 
     fun autoExpandCollapseSmartbarActions(list1: List<*>?, list2: List<*>?) {

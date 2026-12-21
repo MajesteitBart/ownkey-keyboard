@@ -304,4 +304,55 @@ class NgramLatinScorerTest : FunSpec({
             BenchmarkData.nlEn(), "", true, "ok", "ok", "heb", null, null, AutocorrectSettings(enabled = false), { false }, emptySet(),
         ).shouldBeNull()
     }
+
+    test("empty field produces sentence-start next-word predictions") {
+        val en = scorer.predictNextWords(BenchmarkData.enOnly(), "", textStartsAtFieldStart = true, maxCount = 3).shouldNotBeNull()
+        val nl = scorer.predictNextWords(BenchmarkData.nlOnly(), "", textStartsAtFieldStart = true, maxCount = 3).shouldNotBeNull()
+        val nlEn = scorer.predictNextWords(BenchmarkData.nlEn(), "", textStartsAtFieldStart = true, maxCount = 3).shouldNotBeNull()
+        en.size shouldBe 3
+        nl.size shouldBe 3
+        nlEn.size shouldBe 3
+    }
+
+    test("nameBonus respects textStartsAtFieldStart, line breaks, and ellipses") {
+        // Start of field: sentence start -> no name bonus
+        scorer.nameBonus("Becuase", "Becuase", textStartsAtFieldStart = true) shouldBe 0.0
+        // Truncated mid-field window (offset > 0): NOT sentence start -> keeps name protection (FR-06)
+        scorer.nameBonus("Lieke", "Lieke", textStartsAtFieldStart = false) shouldBe NgramLatinScorer.CapitalizedLiteralBonus
+        scorer.nameBonus("Lieke", "  Lieke", textStartsAtFieldStart = false) shouldBe NgramLatinScorer.CapitalizedLiteralBonus
+        // Line breaks (\n, \r, \u2028, \u2029) start a new sentence even with trailing horizontal spaces
+        for (sep in listOf("\n", "\r", "\r\n", "\u2028", "\u2029", "\n  ")) {
+            withClue("sep=${sep.map { it.code }}") {
+                scorer.nameBonus("Becuase", "Hi${sep}Becuase", textStartsAtFieldStart = true) shouldBe 0.0
+            }
+        }
+        // Ellipses continue the sentence -> capitalized word after ellipsis keeps name protection
+        scorer.nameBonus("Lieke", "I saw... Lieke", textStartsAtFieldStart = true) shouldBe NgramLatinScorer.CapitalizedLiteralBonus
+        scorer.nameBonus("Lieke", "I saw… Lieke", textStartsAtFieldStart = true) shouldBe NgramLatinScorer.CapitalizedLiteralBonus
+        // Single period ends the sentence -> no name bonus
+        scorer.nameBonus("Becuase", "Yes. Becuase", textStartsAtFieldStart = true) shouldBe 0.0
+        // End-to-end: typo after newline is still corrected
+        autoCorrection(BenchmarkData.enOnly(), "Becuase", "Yes\n") shouldBe "Because"
+    }
+
+    test("hasPersonalContinuationsAfter=false skips per-candidate personalContinuationScore calls") {
+        var scoreCalls = 0
+        val emptyPersonalHooks = object : LatinScoringHooks by LatinScoringHooks.None {
+            override suspend fun hasPersonalContinuationsAfter(previousWord: String) = false
+            override suspend fun personalContinuationScore(previousWord: String, candidateWord: String): Double {
+                scoreCalls++
+                return 0.0
+            }
+        }
+        val req = LatinScoringRequest(
+            rawInput = "becuase",
+            primaryLocale = BenchmarkData.enOnly().first().locale,
+            languages = BenchmarkData.enOnly(),
+            textBeforeSelection = "I left becuase",
+            maxCandidateCount = 8,
+            policy = HighCertaintyAutocorrectPolicy(),
+        )
+        scorer.score(req, emptyPersonalHooks).firstOrNull { it.isAutoCommit }?.text shouldBe "because"
+        scoreCalls shouldBe 0
+    }
 })

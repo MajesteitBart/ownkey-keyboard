@@ -56,7 +56,52 @@ abstract class AbstractEditorInstance(context: Context) {
         private const val NumCharsBeforeCursor: Int = 256
         private const val NumCharsAfterCursor: Int = 128
         private const val NumCharsSafeMarginBeforeCursor: Int = 128
+        internal const val MaxCachedCharsBeforeCursor: Int = 512
         //private const val NumCharsSafeMarginAfterCursor: Int = 0
+
+        /**
+         * Caps cached `textBeforeSelection` to at most [maxLength] UTF-16 code units without splitting a surrogate
+         * pair. Keeping the window bounded avoids O(L) string copies and BreakIterator scans on every keystroke in
+         * long typing sessions while staying well above [NumCharsSafeMarginBeforeCursor] and [NumCharsBeforeCursor].
+         */
+        internal fun capTextBeforeSelection(
+            text: CharSequence,
+            maxLength: Int = MaxCachedCharsBeforeCursor,
+        ): String {
+            if (text.length <= maxLength) return text.toString()
+            var start = text.length - maxLength
+            if (start < text.length && Character.isLowSurrogate(text[start])) {
+                start++
+            }
+            return text.subSequence(start, text.length).toString()
+        }
+
+        internal fun capTextBeforeSelection(
+            existing: CharSequence,
+            appended: CharSequence,
+            maxLength: Int = MaxCachedCharsBeforeCursor,
+        ): String {
+            val totalLength = existing.length + appended.length
+            if (totalLength <= maxLength) {
+                return buildString(totalLength) {
+                    append(existing)
+                    append(appended)
+                }
+            }
+            val trimCount = totalLength - maxLength
+            return if (trimCount < existing.length) {
+                var start = trimCount
+                if (Character.isLowSurrogate(existing[start])) start++
+                buildString(existing.length - start + appended.length) {
+                    append(existing, start, existing.length)
+                    append(appended)
+                }
+            } else {
+                var start = trimCount - existing.length
+                if (start < appended.length && Character.isLowSurrogate(appended[start])) start++
+                appended.subSequence(start, appended.length).toString()
+            }
+        }
     }
 
     private val keyboardManager by context.keyboardManager()
@@ -388,10 +433,10 @@ abstract class AbstractEditorInstance(context: Context) {
             val newSelection = EditorRange.cursor(selection.start - rm + finalText.length)
             val newContent = content.generateCopy(
                 selection = newSelection,
-                textBeforeSelection = buildString {
-                    append(content.textBeforeSelection.dropLast(rm))
-                    append(finalText)
-                },
+                textBeforeSelection = capTextBeforeSelection(
+                    content.textBeforeSelection.dropLast(rm),
+                    finalText,
+                ),
                 selectedText = "",
             )
             expectedContentQueue.push(newContent)
@@ -675,10 +720,7 @@ abstract class AbstractEditorInstance(context: Context) {
                 val newSelection = EditorRange.cursor(selection.start + text.length)
                 val newContent = content.generateCopy(
                     selection = newSelection,
-                    textBeforeSelection = buildString {
-                        append(content.textBeforeSelection)
-                        append(text)
-                    },
+                    textBeforeSelection = capTextBeforeSelection(content.textBeforeSelection, text),
                     selectedText = "",
                 )
                 val committed = ic.commitText(styledText, 1)
@@ -761,11 +803,13 @@ abstract class AbstractEditorInstance(context: Context) {
             )
             val newContent = content.generateCopy(
                 selection = newSelection,
-                textBeforeSelection = buildString {
-                    append(content.textBeforeSelection.removeSuffix(content.composingText))
-                    append(text)
-                    append(content.textAfterSelection.take(safeCursorAdvance))
-                },
+                textBeforeSelection = capTextBeforeSelection(
+                    buildString {
+                        append(content.textBeforeSelection.removeSuffix(content.composingText))
+                        append(text)
+                        append(content.textAfterSelection.take(safeCursorAdvance))
+                    },
+                ),
                 textAfterSelection = content.textAfterSelection.drop(safeCursorAdvance),
                 selectedText = "",
             )

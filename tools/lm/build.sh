@@ -55,7 +55,20 @@ case "$PROFILE" in
         OUT="${OUT_DIR:-$ASSETS}"
         COUNT_OPTS=(--partitions 32 --workers 6)
         ;;
-    *) echo "unknown PROFILE=$PROFILE (large or small)" >&2; exit 2 ;;
+    compact)
+        # Same large data mix sized to ~55 MB together (leaving ~12 MB headroom for reranker.bin inside a 70 MB budget);
+        # en uses 131,072 vocab (17-bit ids -> 7-bit / 128-bin probability codes in 3-byte entries).
+        SUB_EVERY=([en]=5 [nl]=1)
+        SUB_BLOCK=([en]=200 [nl]=1000)
+        WEB_EXTRA=([en]="3:60000000" [nl]="6:45000000 12:45000000 18:45000000 24:45000000")
+        VOCAB=([en]=131072 [nl]=250000)
+        BIGRAM_T=([en]=16 [nl]=20)
+        TRIGRAM_T=([en]=42 [nl]=52)
+        PWORK="${WORK_DIR:-$WORK/compact}"
+        OUT="${OUT_DIR:-$WORK/compact/models}"
+        COUNT_OPTS=(--partitions 32 --workers 6)
+        ;;
+    *) echo "unknown PROFILE=$PROFILE (large, compact or small)" >&2; exit 2 ;;
 esac
 
 # Curated word lists for the validity flags (lmtool/validity.py). Downloaded once into work/wordlists/.

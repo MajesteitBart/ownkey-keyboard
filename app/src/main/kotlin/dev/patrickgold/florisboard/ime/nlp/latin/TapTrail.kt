@@ -16,6 +16,7 @@
 
 package dev.patrickgold.florisboard.ime.nlp.latin
 
+import dev.patrickgold.florisboard.ime.nlp.latin.engine.AutocorrectTriggerPolicy
 import dev.patrickgold.florisboard.ime.nlp.latin.engine.LatinTap
 
 /**
@@ -32,7 +33,11 @@ object TapTrail {
     private val chars = StringBuilder()
     private val taps = ArrayList<LatinTap>()
 
-    /** A tapped character at view position ([x], [y]) in pixels. Characters outside words are ignored. */
+    internal fun isWordChar(ch: Char): Boolean = ch.isLetter() || ch == '\'' || ch == '’' || ch == '-'
+
+    internal fun isWordText(text: String): Boolean = text.isNotEmpty() && text.all { isWordChar(it) }
+
+    /** A tapped character at view position ([x], [y]) in pixels. Non-trigger non-word characters clear the trail. */
     fun record(code: Int, x: Float, y: Float) {
         val tap = KeyboardGeometrySource.toKeyUnits(x, y) ?: LatinTap(Double.NaN, Double.NaN)
         add(code, tap)
@@ -46,6 +51,25 @@ object TapTrail {
         if (chars.isEmpty()) return
         chars.setLength(chars.length - 1)
         taps.removeAt(taps.lastIndex)
+    }
+
+    /**
+     * Removes the last tap only if [deletedChar] is a word character matching the last recorded tap. Deleting a
+     * space, digit, punctuation, or mismatched character clears any stale trail rather than popping an unrelated tap.
+     */
+    @Synchronized
+    fun removeLastIfMatches(deletedChar: Char) {
+        if (chars.isEmpty()) return
+        if (!isWordChar(deletedChar)) {
+            clear()
+            return
+        }
+        if (chars[chars.length - 1] == normalize(deletedChar)) {
+            chars.setLength(chars.length - 1)
+            taps.removeAt(taps.lastIndex)
+        } else {
+            clear()
+        }
     }
 
     @Synchronized
@@ -70,7 +94,15 @@ object TapTrail {
         // Custom layouts can carry any code; toChars throws on one outside Unicode.
         if (!Character.isValidCodePoint(code)) return
         val ch = Character.toChars(code).singleOrNull() ?: return
-        if (!ch.isLetter() && ch != '\'' && ch != '’' && ch != '-') return
+        if (!isWordChar(ch)) {
+            // Sentence triggers (space, ., ,, !, ?, ;, :) let KeyboardManager score the preceding word right after
+            // recordTap and then call clear(). Non-trigger digits/symbols inside a token clear immediately so taps
+            // from before and after never concatenate.
+            if (!AutocorrectTriggerPolicy.isTrigger(ch.toString())) {
+                clear()
+            }
+            return
+        }
         if (chars.length == MaxTaps) {
             chars.deleteCharAt(0)
             taps.removeAt(0)

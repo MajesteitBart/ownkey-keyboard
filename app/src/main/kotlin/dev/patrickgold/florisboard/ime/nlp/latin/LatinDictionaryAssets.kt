@@ -44,6 +44,9 @@ object LatinDictionaryAssets {
         Dictionary("nl", FlorisLocale.from("nl", "NL"), "ime/dict/ngram/nl.bin"),
     )
 
+    /** Optional bilingual neural reranker asset path (`OKNR` v1), stored uncompressed for zero-copy mmap. */
+    const val NeuralRerankerPath: String = "ime/dict/ngram/reranker.bin"
+
     /** N-gram model asset path by language code, for the languages that have one. */
     val NgramModels: Map<String, String> = Dictionaries
         .mapNotNull { dictionary -> dictionary.ngramModelPath?.let { dictionary.language to it } }

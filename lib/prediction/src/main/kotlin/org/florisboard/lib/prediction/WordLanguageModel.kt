@@ -54,6 +54,12 @@ interface WordLanguageModel {
     fun isCapitalized(id: Int): Boolean
 
     /**
+     * True when the word's dominant written form is all-uppercase (an acronym such as `"FBI"`, `"LMG"`, `"IGT"`).
+     * Distinct from title-case proper names (`"Amsterdam"`, `"Daan"`). Default is false.
+     */
+    fun isAllCaps(id: Int): Boolean = false
+
+    /**
      * The usual written form of [id] for display, for example `"I'm"`, `"Amsterdam"`, `"iPhone"`; [word] when the
      * word is written in lower case. Only differs from [word] in letter case. The default returns [word].
      */
@@ -89,6 +95,35 @@ interface WordLanguageModel {
      * entries, never containing [bosId]. A model without context information returns its top unigrams.
      */
     fun topNext(prev1: Int, prev2: Int, limit: Int): List<ScoredWord>
+
+    /**
+     * Primitive overload of [topNext]: writes up to [limit] word ids into [outIds] and their log probabilities into
+     * [outScores], returning the number written. Implementations may override this to avoid per-entry object
+     * allocations on the hot path.
+     */
+    fun topNextInto(prev1: Int, prev2: Int, limit: Int, outIds: IntArray, outScores: DoubleArray): Int {
+        val list = topNext(prev1, prev2, limit)
+        val n = minOf(list.size, limit, outIds.size, outScores.size)
+        for (i in 0 until n) {
+            outIds[i] = list[i].id
+            outScores[i] = list[i].logProb
+        }
+        return n
+    }
+
+    /**
+     * Optional native context-conditioned prefix completion query: writes up to [limit] word ids whose folded key
+     * starts with [prefix] (ranked by `logProb(id, prev1, prev2)` descending) into [outIds] and [outScores].
+     * Returns `-1` when the model does not support native prefix completion queries.
+     */
+    fun topCompletionsInto(
+        prefix: String,
+        prev1: Int,
+        prev2: Int,
+        limit: Int,
+        outIds: IntArray,
+        outScores: DoubleArray,
+    ): Int = -1
 }
 
 /** A word id with a natural-log probability. */

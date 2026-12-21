@@ -60,4 +60,21 @@ The validity flags (one bit per vocabulary word: is it in a curated word list) a
   > in supporting documentation. Kevin Atkinson makes no representations about the suitability of this database
   > for any purpose. It is provided "as is" without express or implied warranty.
 
+## Neural reranker (`reranker.bin`)
+
+`reranker.bin` is a compact bilingual (English/Dutch) INT8 causal Transformer reranker (`OKNR` v1, format in
+`tools/lm/OKNR_FORMAT.md`) trained offline with `tools/lm/neural/` for on-device candidate reranking. It contains
+quantized model weights and a lowercase vocabulary list only, no running text.
+
+Training and distillation sources (all benchmark sentences from `tools/kbbench/corpus/` are exact-match excluded):
+
+- **OpenSubtitles v2018 (OPUS)**, English and Dutch (cited above).
+- **FineWeb** and **FineWeb-2** by Hugging Face (ODC-By v1.0, cited above).
+- **OpenAssistant Conversations (`oasst1` / `oasst2`)**, Apache-2.0.
+- **UltraChat 200k** (HuggingFaceH4), MIT License.
+- **SODA (`allenai/soda`)**, CC BY 4.0.
+- **Dutch conversational datasets**: `aacudad/86k_DUTCH_conversational` and
+  `BramVanroy/stackoverflow-chat-dutch` (Apache-2.0, Hugging Face), plus **Qwen2.5-0.5B** (Apache-2.0) used offline
+  as a knowledge-distillation teacher during Stage 2 reranker training.
+
 Keep this attribution when redistributing these files.

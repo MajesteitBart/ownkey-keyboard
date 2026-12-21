@@ -64,8 +64,9 @@ def main() -> None:
         from . import count
 
         excl = [] if args.no_exclusion else [os.path.join(CORPUS, "dev.jsonl"), os.path.join(CORPUS, "test.jsonl")]
+        latin_only = args.lang in ("en", "nl")
         count.run(args.prep, args.out, excl, args.vocab, args.min_count, min_df=args.min_df, workers=args.workers,
-                  block_lines=args.block_lines, npart=args.partitions)
+                  block_lines=args.block_lines, npart=args.partitions, latin_only=latin_only)
     elif args.cmd == "build":
         from . import binfmt, kn
 

@@ -168,4 +168,41 @@ class PersonalNgramModelTest : FunSpec({
         restored.clear()
         restored.continuationsAfter("kind") shouldBe emptyMap()
     }
+
+    test("secondary indexes stay in sync across eviction, restore, and clear") {
+        val model = PersonalNgramModel(maxBigrams = 4, maxTrigrams = 4)
+        // Hot pair/trigram kept across eviction
+        repeat(5) { model.learn(listOf("see", "you", "soon")) }
+        // Cold entries to force eviction (headroom = 1.2 * 4 = 4 -> evicts at size 5)
+        for (w in listOf("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")) {
+            model.learn(listOf(w, "mid", "tail"))
+        }
+
+        model.hasContinuationsAfter("you") shouldBe true
+        model.predictNext("see", "you", 5).map { it.word } shouldBe listOf("soon")
+        model.continuationScore("you", "soon") shouldBeGreaterThan 0.0
+
+        // Evicted entries must not linger in secondary indexes
+        val snapshotBigrams = model.snapshotBigrams()
+        val snapshotTrigrams = model.snapshotTrigrams()
+        for (w in listOf("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")) {
+            val expectedPresent = snapshotBigrams.keys.any { it.startsWith("$w ") }
+            model.hasContinuationsAfter(w) shouldBe expectedPresent
+            if (!expectedPresent) {
+                model.predictNext(null, w, 5).shouldBeEmpty()
+            }
+        }
+
+        // Restore rebuilds secondary indexes cleanly
+        val restored = PersonalNgramModel(maxBigrams = 4, maxTrigrams = 4)
+        restored.restore(snapshotBigrams, snapshotTrigrams)
+        restored.hasContinuationsAfter("you") shouldBe true
+        restored.predictNext("see", "you", 5).map { it.word } shouldBe listOf("soon")
+
+        // Clear empties secondary indexes too
+        restored.clear()
+        restored.hasContinuationsAfter("you") shouldBe false
+        restored.predictNext("see", "you", 5).shouldBeEmpty()
+        restored.continuationScore("you", "soon") shouldBe 0.0
+    }
 })

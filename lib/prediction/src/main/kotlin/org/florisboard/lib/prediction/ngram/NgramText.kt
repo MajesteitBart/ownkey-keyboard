@@ -32,6 +32,17 @@ object NgramText {
     fun isWordChar(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_' || isApostrophe(c)
 
     fun normalizeToken(word: String): String {
+        val len = word.length
+        if (len == 0) return word
+        var fast = true
+        for (i in 0 until len) {
+            val c = word[i]
+            if (c in 'a'..'z') continue
+            if (c == '\'' && i > 0 && i < len - 1) continue
+            fast = false
+            break
+        }
+        if (fast) return word
         val nfkc = Normalizer.normalize(word, Normalizer.Form.NFKC)
         val sb = StringBuilder(nfkc.length)
         for (c in nfkc) sb.append(if (c in APOSTROPHES) '\'' else c)
@@ -39,6 +50,26 @@ object NgramText {
     }
 
     fun fold(token: String): String {
+        val len = token.length
+        var hasApostrophe = false
+        var hasNonAscii = false
+        for (i in 0 until len) {
+            val c = token[i]
+            if (c.code > 0x7F) {
+                hasNonAscii = true
+                break
+            }
+            if (c == '\'') hasApostrophe = true
+        }
+        if (!hasNonAscii) {
+            if (!hasApostrophe) return token
+            val sb = StringBuilder(len)
+            for (i in 0 until len) {
+                val c = token[i]
+                if (c != '\'') sb.append(c)
+            }
+            return sb.toString()
+        }
         val nfd = Normalizer.normalize(token, Normalizer.Form.NFD)
         val sb = StringBuilder(nfd.length)
         for (c in nfd) {

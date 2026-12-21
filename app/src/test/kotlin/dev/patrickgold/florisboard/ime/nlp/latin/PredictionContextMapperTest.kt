@@ -16,6 +16,8 @@
 
 package dev.patrickgold.florisboard.ime.nlp.latin
 
+import dev.patrickgold.florisboard.ime.editor.EditorContent
+import dev.patrickgold.florisboard.ime.editor.EditorRange
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import org.florisboard.lib.prediction.PredictionContext
@@ -125,6 +127,40 @@ class PredictionContextMapperTest : FunSpec({
             result.words shouldBe listOf("nu")
             result.languageHintWords.size shouldBe PredictionContextMapper.MaxHintWords
             result.languageHintWords.last() shouldBe "zin" + ('a' + 19)
+        }
+    }
+
+    context("personal n-gram sentence boundary isolation") {
+        test("learningTokens never crosses sentence boundaries and keeps single words for timesTyped") {
+            PredictionContextMapper.learningTokens("Thanks. I", true) shouldBe listOf("i")
+            PredictionContextMapper.learningTokens("Hello!\nWorld", true) shouldBe listOf("world")
+            PredictionContextMapper.learningTokens("Really?\r\nYes", true) shouldBe listOf("yes")
+            PredictionContextMapper.learningTokens("Wait... maybe", true) shouldBe listOf("wait", "maybe")
+            PredictionContextMapper.learningTokens("Thijs", true) shouldBe listOf("thijs")
+            PredictionContextMapper.learningTokens("See you tomorrow", true) shouldBe listOf("see", "you", "tomorrow")
+        }
+
+        test("personalNextWordPair returns null at empty field and after sentence boundaries") {
+            PredictionContextMapper.personalNextWordPair("", true) shouldBe (null to null)
+            PredictionContextMapper.personalNextWordPair("Hello. ", true) shouldBe (null to null)
+            PredictionContextMapper.personalNextWordPair("Hello!\n", true) shouldBe (null to null)
+            PredictionContextMapper.personalNextWordPair("Thanks. I ", true) shouldBe (null to "i")
+            PredictionContextMapper.personalNextWordPair("See you ", true) shouldBe ("see" to "you")
+            PredictionContextMapper.personalNextWordPair("Wait... ", true) shouldBe (null to "wait")
+        }
+
+        test("empty-field sentence-start next-word eligibility") {
+            val emptyField = EditorContent("", 0, EditorRange.cursor(0), EditorRange.Unspecified, EditorRange.Unspecified)
+            val blankField = EditorContent("  ", 0, EditorRange.cursor(2), EditorRange.Unspecified, EditorRange.Unspecified)
+            val nonEmpty = EditorContent("Hi ", 0, EditorRange.cursor(3), EditorRange.Unspecified, EditorRange.Unspecified)
+            val selected = EditorContent("   ", 0, EditorRange(0, 3), EditorRange.Unspecified, EditorRange.Unspecified)
+
+            LatinLanguageProvider.shouldPredictEmptyFieldNextWord(emptyField, isEmailField = false) shouldBe true
+            LatinLanguageProvider.shouldPredictEmptyFieldNextWord(blankField, isEmailField = false) shouldBe true
+            LatinLanguageProvider.shouldPredictEmptyFieldNextWord(emptyField, isEmailField = true) shouldBe false
+            LatinLanguageProvider.shouldPredictEmptyFieldNextWord(EditorContent.Unspecified, isEmailField = false) shouldBe false
+            LatinLanguageProvider.shouldPredictEmptyFieldNextWord(selected, isEmailField = false) shouldBe false
+            LatinLanguageProvider.shouldPredictEmptyFieldNextWord(nonEmpty, isEmailField = false) shouldBe false
         }
     }
 })

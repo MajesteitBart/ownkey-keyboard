@@ -17,6 +17,7 @@ import multiprocessing as mp
 import os
 import sys
 import time
+import unicodedata
 from collections import Counter
 
 import numpy as np
@@ -169,11 +170,34 @@ def _pass1(job):
     return uni, init, noninit, cased, df, dropped, lines
 
 
-def choose_vocab(uni: Counter, df: Counter, max_size: int, min_count: int, min_df: int) -> list[str]:
+def _is_latin_word(word: str) -> bool:
+    for ch in word:
+        if ch == "'":
+            continue
+        if ch.isascii():
+            continue
+        if "LATIN" not in unicodedata.name(ch, ""):
+            return False
+    return True
+
+
+# Common Greek/Cyrillic lowercase OCR confusables appearing inside Latin subtitle/web tokens ("yοu", "νan", "еn").
+_HOMOGLYPH_TRANS = str.maketrans({
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x",
+    "а": "a", "в": "b", "е": "e", "і": "i", "ј": "j", "к": "k", "м": "m", "о": "o", "р": "p", "с": "c",
+    "ѕ": "s", "т": "t", "у": "y", "х": "x",
+})
+
+
+def choose_vocab(uni: Counter, df: Counter, max_size: int, min_count: int, min_df: int,
+                 latin_only: bool = False) -> list[str]:
     """Top words by count among those with count >= min_count that occur in >= min_df blocks of
     BLOCK_LINES prepared lines (about one film / a few web pages; per file with --block-lines, so that a subtitle
     sample of every line can use 1000-line blocks): drops film-specific names and typos."""
-    cands = [(c, w) for w, c in uni.items() if c >= min_count and df[w] >= min_df and len(w) <= 40]
+    cands = [
+        (c, w) for w, c in uni.items()
+        if c >= min_count and df[w] >= min_df and len(w) <= 40 and (not latin_only or _is_latin_word(w))
+    ]
     cands.sort(key=lambda x: (-x[0], x[1]))
     words = [w for _, w in cands[: max_size - 1]]  # id 0 is <s>
     return words
@@ -186,13 +210,22 @@ def sort_key(word: str) -> tuple[bytes, bytes]:
 OCR_PRONOUNS = {"l", "l'm", "l'll", "l'd", "l've"}
 
 
-def ocr_repairs(uni: Counter, init: Counter, ratio: float = 10.0, min_target: int = 100) -> dict[str, str]:
-    """Subtitle OCR often reads a capital I as a lower-case l ("lt's", "l'm", "lk", "lemand"). Map a token that
-    starts with "l" to its "i" variant when the variant is >= ratio times more frequent and the token mostly occurs
-    sentence-initially (where the capital I was) or is an English pronoun form."""
+def ocr_repairs(uni: Counter, init: Counter, ratio: float = 10.0, min_target: int = 100,
+                latin_only: bool = False) -> dict[str, str]:
+    """Subtitle OCR often reads a capital I as a lower-case l ("lt's", "l'm", "lk", "lemand") or substitutes Greek /
+    Cyrillic homoglyphs ("yοu", "tο", "νan"). Map those tokens to their real Latin variants."""
     out = {}
     for t, c in uni.items():
-        if not t.startswith("l") or c < 2:
+        if c < 2:
+            continue
+        if latin_only and not t.isascii() and not _is_latin_word(t):
+            repaired = t.translate(_HOMOGLYPH_TRANS)
+            if repaired != t and _is_latin_word(repaired):
+                tc = uni.get(repaired, 0)
+                if tc >= min_target and tc >= c:
+                    out[t] = repaired
+                    continue
+        if not t.startswith("l"):
             continue
         target = "i" + t[1:]
         tc = uni.get(target, 0)
@@ -289,7 +322,7 @@ def merge_partition(outdir: str, name: str, p: int) -> tuple[np.ndarray, np.ndar
 
 def run(prep_files: list[str], outdir: str, exclusion_files: list[str], vocab_size: int, min_count: int,
         min_df: int = 3, workers: int = 8, chunk_bytes: int = 24 << 20, block_lines: list[int] | None = None,
-        npart: int = NPART) -> dict:
+        npart: int = NPART, latin_only: bool = False) -> dict:
     """[block_lines]: lines per dispersion block, one value for all prepared files or one per file (default
     BLOCK_LINES). Id bits grow beyond ID_BITS when the vocabulary needs it; [npart] partitions bound the memory of
     the merge and of lmtool.kn (more partitions for bigger corpora)."""
@@ -324,11 +357,11 @@ def run(prep_files: list[str], outdir: str, exclusion_files: list[str], vocab_si
             lines += nl
     print(f"  pass1: {lines:,} lines, {dropped} excluded, {len(uni):,} types, {sum(uni.values()):,} tokens, "
           f"{time.time() - t0:.0f}s", file=sys.stderr, flush=True)
-    ocr = ocr_repairs(uni, init)
+    ocr = ocr_repairs(uni, init, latin_only=latin_only)
     for t, target in ocr.items():
         uni[target] += uni.pop(t)
         df[target] = max(df.get(target, 0), df.pop(t, 0))
-    words = choose_vocab(uni, df, vocab_size, min_count, min_df)
+    words = choose_vocab(uni, df, vocab_size, min_count, min_df, latin_only=latin_only)
     words.sort(key=sort_key)
     caps = casing_flags(words, noninit, cased)
     n_types = len(uni)

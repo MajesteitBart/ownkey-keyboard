@@ -313,6 +313,9 @@ fun TextKeyboardLayout(
                 }
                 desiredKey.visibleBounds.applyFrom(desiredKey.touchBounds).deflateBy(keyMarginH, keyMarginV)
                 keyboard.layout(keyboardWidth, keyboardHeight, desiredKey, true, splitSpec)
+                if (keyboard.mode == KeyboardMode.CHARACTERS) {
+                    KeyboardGeometrySource.invalidate()
+                }
             }
         }
 

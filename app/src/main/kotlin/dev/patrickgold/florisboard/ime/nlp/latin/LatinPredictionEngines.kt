@@ -30,6 +30,7 @@ import org.florisboard.lib.prediction.PersonalOverlay
 import org.florisboard.lib.prediction.PredictionEngine
 import org.florisboard.lib.prediction.SpatialModel
 import org.florisboard.lib.prediction.WordLanguageModel
+import org.florisboard.lib.prediction.neural.NeuralReranker
 import org.florisboard.lib.prediction.ngram.NgramWordModel
 import java.io.FileInputStream
 import java.io.InputStream
@@ -56,11 +57,13 @@ import java.nio.channels.FileChannel
  */
 internal class LatinPredictionEngines(
     private val scope: CoroutineScope,
+    private val loadReranker: (() -> NeuralReranker?)? = null,
     private val loadModel: (language: String) -> WordLanguageModel,
 ) {
     private val lock = Any()
     // The most recently requested model load; the next one waits for it (see the class documentation).
     private var lastLoad: Deferred<*>? = null
+    private var rerankerLoad: Deferred<NeuralReranker?>? = null
     private val lexicons = HashMap<String, Deferred<Lexicon>>()
     private val engines = HashMap<List<String>, Deferred<PredictionEngine>>()
     private val derived = object : LinkedHashMap<DerivedKey, PredictionEngine>(8, 0.75f, true) {
@@ -80,7 +83,12 @@ internal class LatinPredictionEngines(
     fun prepare(languages: List<String>): Deferred<PredictionEngine> = synchronized(lock) {
         engines.getOrPut(languages) {
             val parts = languages.map { lexiconLocked(it) }
-            scope.async { PredictionEngine.fromLexicons(parts.map { it.await() }) }
+            val reranker = rerankerLocked()
+            scope.async {
+                val builtLexicons = parts.map { it.await() }
+                val nn = reranker?.let { awaitOrNull(it) }
+                PredictionEngine.fromLexicons(builtLexicons, reranker = nn)
+            }
         }
     }
 
@@ -118,6 +126,23 @@ internal class LatinPredictionEngines(
         if (overlay != null) engine = engine.withPersonalOverlay(overlay)
         synchronized(lock) { derived[key] = engine }
         return engine
+    }
+
+    private fun rerankerLocked(): Deferred<NeuralReranker?>? {
+        val loader = loadReranker ?: return null
+        rerankerLoad?.let { return it }
+        val previous = lastLoad
+        return scope.async {
+            previous?.join()
+            try {
+                loader()
+            } catch (_: Throwable) {
+                null
+            }
+        }.also {
+            rerankerLoad = it
+            lastLoad = it
+        }
     }
 
     private fun lexiconLocked(language: String): Deferred<Lexicon> = lexicons.getOrPut(language) {
@@ -198,6 +223,23 @@ internal class LatinPredictionEngines(
             if (mapped != null) return NgramWordModel.load(mapped, language)
             val budget = heapBudget()
             return open().use { NgramWordModel.load(it, language, maxBytes = budget) }
+        }
+
+        fun loadNeuralReranker(
+            map: () -> ByteBuffer,
+            open: () -> InputStream,
+            onMapFailed: (Exception) -> Unit = {},
+            heapBudget: () -> Long = { heapCopyBudget() },
+        ): NeuralReranker {
+            val mapped = try {
+                map()
+            } catch (e: Exception) {
+                onMapFailed(e)
+                null
+            }
+            if (mapped != null) return NeuralReranker.load(mapped, isHeapCopy = false)
+            val budget = heapBudget()
+            return open().use { NeuralReranker.load(it, maxBytes = budget) }
         }
 
         /**

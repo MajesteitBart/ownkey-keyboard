@@ -35,23 +35,41 @@ NEG_INF = float("-inf")
 # ------------------------------------------------------------------------------------------------ quantisation
 
 
-def kmeans1d(values: np.ndarray, k: int, iters: int = 25) -> np.ndarray:
-    v = np.sort(np.asarray(values, dtype=np.float64))
-    if len(v) == 0:
+def kmeans1d(values: np.ndarray, k: int, iters: int = 25, weights: np.ndarray | None = None) -> np.ndarray:
+    raw_v = np.asarray(values, dtype=np.float64)
+    if len(raw_v) == 0:
         return np.zeros(k)
+    order = np.argsort(raw_v)
+    v = raw_v[order]
+    w = None if weights is None else np.asarray(weights, dtype=np.float64)[order]
     uniq = np.unique(v)
     if len(uniq) <= k:
         c = np.concatenate([uniq, np.full(k - len(uniq), uniq[-1])])
         return np.sort(c)
-    c = np.unique(np.quantile(v, (np.arange(k) + 0.5) / k))
+    if w is not None:
+        cw = np.cumsum(w)
+        total_w = float(cw[-1])
+        if total_w > 0.0:
+            q_idx = np.searchsorted(cw, (np.arange(k) + 0.5) / k * total_w)
+            c = np.unique(v[np.minimum(q_idx, len(v) - 1)])
+        else:
+            c = np.unique(np.quantile(v, (np.arange(k) + 0.5) / k))
+            w = None
+    else:
+        c = np.unique(np.quantile(v, (np.arange(k) + 0.5) / k))
     if len(c) < k:  # many repeated values: start from evenly spaced distinct values instead
         c = uniq[np.round(np.linspace(0, len(uniq) - 1, k)).astype(np.int64)]
     for _ in range(iters):
         mids = (c[1:] + c[:-1]) / 2
         a = np.searchsorted(mids, v)
-        sums = np.bincount(a, weights=v, minlength=k)
-        cnt = np.bincount(a, minlength=k)
-        newc = np.where(cnt > 0, sums / np.maximum(cnt, 1), c)
+        if w is not None:
+            sums = np.bincount(a, weights=v * w, minlength=k)
+            cnt = np.bincount(a, weights=w, minlength=k)
+            newc = np.where(cnt > 0.0, sums / np.maximum(cnt, 1e-30), c)
+        else:
+            sums = np.bincount(a, weights=v, minlength=k)
+            cnt = np.bincount(a, minlength=k)
+            newc = np.where(cnt > 0, sums / np.maximum(cnt, 1), c)
         newc = np.sort(newc)
         if np.allclose(newc, c):
             break
@@ -174,8 +192,12 @@ def write_model_raw(path: str, words: list[str], casing: dict, model, meta: dict
     sections[b"UTOP"] = struct.pack("<I", len(order)) + order.astype("<u4").tobytes()
 
     nq = 1 << q_bits
-    cb_bi = kmeans1d(model.bi_lp, nq).astype(np.float32)
-    cb_tri = kmeans1d(model.tri_lp, nq).astype(np.float32)
+    # Probability-weighted k-means (sqrt(p) weighting) allocates fine resolution to high-probability bigrams and
+    # trigrams that dominate top-k ranking, eliminating large quantization steps near [-3, 0].
+    bi_weights = np.exp(0.5 * model.bi_lp) if len(model.bi_lp) else None
+    tri_weights = np.exp(0.5 * model.tri_lp) if len(model.tri_lp) else None
+    cb_bi = kmeans1d(model.bi_lp, nq, weights=bi_weights).astype(np.float32)
+    cb_tri = kmeans1d(model.tri_lp, nq, weights=tri_weights).astype(np.float32)
     nz2 = model.bow2[model.bow2 != 0]
     cb_b2 = np.concatenate([[0.0], kmeans1d(nz2, 255)]).astype(np.float32)
     cb_b3 = kmeans1d(model.tctx_bow, 256).astype(np.float32)

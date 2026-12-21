@@ -106,9 +106,32 @@ object PredictionContextMapper {
         val input = rawInput.trim()
         if (input.isEmpty()) return text
         if (text.endsWith(input, ignoreCase = true)) return text.substring(0, text.length - input.length)
-        var end = text.length
-        while (end > 0 && NgramText.isWordChar(text[end - 1])) end--
-        return text.substring(0, end)
+        val end = text.length
+        var cur = end
+        while (cur > 0 && NgramText.isWordChar(text[cur - 1])) cur--
+        return text.substring(0, cur)
+    }
+
+    /**
+     * Words of the current sentence before the cursor for personal n-gram learning (`PersonalNgramStore.learn`).
+     * Respects the same sentence boundaries (`.`, `!`, `?`, line breaks; ellipses continue) as [map], so
+     * cross-sentence pairs like `"Thanks. I"` are never learned as bigrams, while single sentence-initial words
+     * (`["i"]`, `["thijs"]`) are still returned so `timesTyped` can count them.
+     */
+    fun learningTokens(textBeforeSelection: CharSequence, textStartsAtFieldStart: Boolean): List<String> {
+        return map(textBeforeSelection, rawInput = "", textStartsAtFieldStart = textStartsAtFieldStart).words
+    }
+
+    /**
+     * Preceding `(prev2, prev1)` word pair within the current sentence for personal next-word prediction
+     * (`PersonalNgramStore.predictNext`). Returns `null to null` on an empty field or right after a sentence
+     * boundary (`"Hello. "`), and `null to prev1` after the first word of a new sentence (`"Thanks. I "`).
+     */
+    fun personalNextWordPair(textBeforeSelection: CharSequence, textStartsAtFieldStart: Boolean): Pair<String?, String?> {
+        val words = map(textBeforeSelection, rawInput = "", textStartsAtFieldStart = textStartsAtFieldStart).words
+        val prev1 = words.lastOrNull() ?: return null to null
+        val prev2 = words.getOrNull(words.lastIndex - 1)
+        return prev2 to prev1
     }
 
     private class Sentence(val startsAtBoundary: Boolean) {

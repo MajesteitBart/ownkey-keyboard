@@ -37,19 +37,19 @@ class PersonalNextWordBlendTest : FunSpec({
         PersonalNextWordBlend.blend(engine, emptyList(), limit = 2).map { it.word } shouldBe listOf("de", "het")
     }
 
-    test("a phrase learned once reaches the visible slots") {
+    test("a phrase learned once reaches the visible slots without hijacking slot 1") {
         val blended = PersonalNextWordBlend.blend(engine, listOf(PersonalPrediction("sportschool", 1)), limit = 8) { it }
-        // beta = 1 / (1 + 3) = 0.25: "sportschool" gets 0.25, "de" 0.75 * 0.30 = 0.225.
-        blended.map { it.word }.take(3) shouldBe listOf("sportschool", "de", "het")
-        blended.first().prob shouldBe (0.25 plusOrMinus 1e-9)
-        blended.first().candidate shouldBe null
+        // beta = 1 / (1 + 6) = 1/7: "de" stays #1 (6/7 * 0.30 = 0.2571), "het" #2 (0.1714), "sportschool" #3 (0.1429).
+        blended.map { it.word }.take(3) shouldBe listOf("de", "het", "sportschool")
+        blended[2].prob shouldBe ((1.0 / 7.0) plusOrMinus 1e-9)
+        blended[2].candidate shouldBe null
     }
 
     test("personal evidence for a word the engine predicts adds to its probability") {
         val blended = PersonalNextWordBlend.blend(engine, listOf(PersonalPrediction("een", 3)), limit = 8)
-        // beta = 3 / 6 = 0.5: "een" = 0.5 * 0.15 + 0.5 = 0.575.
+        // beta = 3 / (3 + 6) = 1/3: "een" = (2/3) * 0.15 + 1/3 = 0.4333...
         blended.first().word shouldBe "een"
-        blended.first().prob shouldBe (0.575 plusOrMinus 1e-9)
+        blended.first().prob shouldBe (((2.0 / 3.0) * 0.15 + (1.0 / 3.0)) plusOrMinus 1e-9)
         blended.first().candidate shouldBe engine[2]
     }
 

@@ -88,6 +88,10 @@ data class CleanSentence(
     val revisions: List<RevisionEvent> = emptyList(),
     /** Every revision proposal, applied or not (with `keepProposals`). */
     val proposals: List<RevisionEvent> = emptyList(),
+    /** Next-word prediction hits at slot 0 (rank 1). */
+    val nextWordTop1Hits: Int = 0,
+    /** Sum of reciprocal ranks (`1 / (rank + 1)`) for next-word hits in top-3. */
+    val nextWordMrrSum: Double = 0.0,
 )
 
 /** Noisy-typist outcome of one sentence. */
@@ -185,10 +189,18 @@ class Simulator(
         return r
     }
 
-    fun runClean(sentence: CorpusSentence, latency: LatencyRecorder? = null, keepEvents: Boolean = false): CleanSentence {
+    fun runClean(
+        sentence: CorpusSentence,
+        latency: LatencyRecorder? = null,
+        keepEvents: Boolean = false,
+        nextWordLatency: LatencyRecorder? = null,
+        completionLatency: LatencyRecorder? = null,
+    ): CleanSentence {
         var taps = 0
         var needed = 0
         var nextWordHits = 0
+        var nextWordTop1Hits = 0
+        var nextWordMrrSum = 0.0
         var desyncs = 0
         val picks = IntArray(PICK_BUCKETS)
         val events = ArrayList<String>()
@@ -209,14 +221,27 @@ class Simulator(
                 val remaining = letters.length - typed + 1
                 val prefix = letters.substring(0, typed)
                 val touches = if (useTouches) prefix.map { spatial.centre(it) } else null
-                val res = timed(latency) { engine.suggest(ctx, prefix, touches, isProtected = isProtected, isBlocked = isBlocked) }
+                val res = if (latency != null || nextWordLatency != null || completionLatency != null) {
+                    val t0 = System.nanoTime()
+                    val r = engine.suggest(ctx, prefix, touches, isProtected = isProtected, isBlocked = isBlocked)
+                    val dt = System.nanoTime() - t0
+                    latency?.add(dt)
+                    if (typed == 0) nextWordLatency?.add(dt) else completionLatency?.add(dt)
+                    r
+                } else {
+                    engine.suggest(ctx, prefix, touches, isProtected = isProtected, isBlocked = isBlocked)
+                }
                 val slots = res.displaySlots(8).take(slotsVisible)
                 val hit = slots.indexOfFirst { BenchText.fold(it.word) == target }
                 if (hit >= 0 && remaining > 1) {
                     taps++
                     picked = true
                     picks[minOf(typed, PICK_BUCKETS - 1)]++
-                    if (typed == 0) nextWordHits++
+                    if (typed == 0) {
+                        nextWordHits++
+                        if (hit == 0) nextWordTop1Hits++
+                        nextWordMrrSum += 1.0 / (hit + 1)
+                    }
                     break
                 }
                 if (typed == letters.length) {
@@ -254,7 +279,7 @@ class Simulator(
         }
         return CleanSentence(
             sentence.id, sentence.lang, taps, needed, sentence.words.size, nextWordHits, picks, desyncs, events, revisions,
-            proposals,
+            proposals, nextWordTop1Hits, nextWordMrrSum,
         )
     }
 
@@ -359,12 +384,17 @@ class Simulator(
             val needed = rows.sumOf { it.needed }
             val words = rows.sumOf { it.words }
             val nw = rows.sumOf { it.nextWordHits }
+            val nw1 = rows.sumOf { it.nextWordTop1Hits }
+            val nwMrr = rows.sumOf { it.nextWordMrrSum }
             val picks = IntArray(PICK_BUCKETS)
             rows.forEach { r -> r.picksByTyped.forEachIndexed { i, v -> picks[i] += v } }
             return linkedMapOf(
                 "sentences" to rows.size, "words" to words, "taps" to taps, "needed" to needed,
                 "ksr" to 1.0 - taps.toDouble() / maxOf(needed, 1), "next_word_hits" to nw,
-                "next_word_hit_rate" to nw.toDouble() / maxOf(words, 1), "picks_by_letters_typed" to picks.toList(),
+                "next_word_hit_rate" to nw.toDouble() / maxOf(words, 1),
+                "next_word_top1_rate" to nw1.toDouble() / maxOf(words, 1),
+                "next_word_mrr" to nwMrr / maxOf(words, 1),
+                "picks_by_letters_typed" to picks.toList(),
                 "desyncs" to rows.sumOf { it.desyncs },
                 "revisions" to rows.sumOf { it.revisions.size },
                 "false_revisions" to rows.sumOf { r -> r.revisions.count { it.isWrong } },

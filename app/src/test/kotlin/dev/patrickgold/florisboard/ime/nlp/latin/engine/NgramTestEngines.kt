@@ -19,6 +19,7 @@ package dev.patrickgold.florisboard.ime.nlp.latin.engine
 import dev.patrickgold.florisboard.ime.nlp.latin.LatinDictionaryAssets
 import org.florisboard.lib.prediction.Lexicon
 import org.florisboard.lib.prediction.PredictionEngine
+import org.florisboard.lib.prediction.neural.NeuralReranker
 import org.florisboard.lib.prediction.ngram.NgramWordModel
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -37,6 +38,11 @@ internal object NgramTestEngines {
     private val lexicons = ConcurrentHashMap<String, Lexicon>()
     private val engines = ConcurrentHashMap<List<String>, PredictionEngine>()
 
+    private val reranker: NeuralReranker? by lazy {
+        val file = File(moduleDir, "src/main/assets/${LatinDictionaryAssets.NeuralRerankerPath}")
+        if (file.isFile) NeuralReranker.load(file) else null
+    }
+
     private fun lexicon(language: String): Lexicon = lexicons.getOrPut(language) {
         val path = requireNotNull(LatinDictionaryAssets.NgramModels[language]) { "no n-gram model for $language" }
         Lexicon.build(NgramWordModel.load(File(moduleDir, "src/main/assets/$path"), language))
@@ -45,7 +51,7 @@ internal object NgramTestEngines {
     /** The engine for [languages] (primary first), or null when one of them has no model. */
     fun engineFor(languages: List<String>): PredictionEngine? {
         if (languages.isEmpty() || languages.any { it !in LatinDictionaryAssets.NgramModels }) return null
-        return engines.getOrPut(languages) { PredictionEngine.fromLexicons(languages.map { lexicon(it) }) }
+        return engines.getOrPut(languages) { PredictionEngine.fromLexicons(languages.map { lexicon(it) }, reranker = reranker) }
     }
 
     /** An n-gram scorer over the shipped models that falls back to [fallback]. */

@@ -52,10 +52,37 @@ data class EngineConfig(
     val transpositionCost: Double = 2.5,
     /** Extra cost of any edit that touches the first letter of the word. */
     val firstLetterPenalty: Double = 1.0,
+    /** Extra cost (beyond [omissionCost]) for omitting the first letter of the intended word (`igt->ligt`, `oin->join`). */
+    val firstLetterOmissionPenalty: Double = 0.0,
+    /**
+     * Extra cost (beyond [insertionCost]) for inserting/deleting an unrelated character before the first intended
+     * letter (`gboard -> board`, `kga -> ga`, `kvind -> vind`).
+     */
+    val firstLetterInsertionPenalty: Double = 3.5,
+    /**
+     * With touch points, [firstLetterPenalty] on a first-letter substitution is waived only when the touch cost of the
+     * substitute letter is within this many nats of the tapped key's own cost (genuinely off-centre taps); centre taps
+     * keep the penalty so 1-edit corrections do not steal clean completion slots.
+     */
+    val touchFirstLetterThreshold: Double = 0.0,
     /** Maximum number of edits (substitutions of a different key, omissions, insertions, transpositions). */
     val maxEdits: Int = 2,
     /** Maximum number of edits for inputs of at most [shortInputLength] letters. */
     val maxEditsShort: Int = 1,
+    /**
+     * Channel cost ceiling for 2-edit full-word candidates on short inputs (`2..shortInputLength` letters).
+     * When > 0, allows recovering 2-slip short words (`ger->het`, `nr->je`, `ri->to`, `yhs->the`) without
+     * admitting noisy high-cost 2-edit completions. 0 disables 2-edit short search.
+     */
+    val shortMaxEdits2Cost: Double = 5.5,
+    /** Restrict 2-edit short-word search to touch-coordinate inputs (off in key-code-only mode). */
+    val shortMaxEdits2TouchesOnly: Boolean = true,
+    /** Restrict 2-edit short-word autocorrect targets to same-length double-substitution slips. */
+    val shortMaxEdits2SameLengthOnly: Boolean = true,
+    /** Minimum input length for a cost-bounded 3-edit rescue pass on unknown words with no 2-edit autocorrect. */
+    val longRescueLength: Int = 7,
+    /** Maximum edits for the long-word unknown rescue pass (0 disables). */
+    val longRescueMaxEdits: Int = 3,
     /** Inputs up to this length use the short-input limits and thresholds. */
     val shortInputLength: Int = 3,
     /** Channel cost budget; decoder paths above it are pruned. */
@@ -67,9 +94,14 @@ data class EngineConfig(
     /** Log prior of every non-primary language relative to the primary one. */
     val secondaryLanguageLogPrior: Double = -0.7,
     /** Number of most recent context words used as language evidence. */
-    val languageEvidenceWords: Int = 6,
+    val languageEvidenceWords: Int = 8,
     /** Per-word decay of language evidence with age (1 = no decay). */
     val languageEvidenceDecay: Double = 0.85,
+    /**
+     * Blend of unigram log probability into each language-evidence word (`(1 - mix) * logProb + mix * unigram`),
+     * preventing untranslated foreign idioms inside a language model from flipping the sentence language posterior.
+     */
+    val languageEvidenceUnigramMix: Double = 0.40,
     /**
      * Weight of the summed context log likelihoods in the language posterior. Kept at 1.0 with the large n-gram models
      * (tools/lm, 250k nl / 150k en words): on dev, 1.25 fixed one more word on 2 of 5 tap seeds with key codes and on
@@ -78,6 +110,11 @@ data class EngineConfig(
     val languageEvidenceWeight: Double = 1.0,
     /** Every language keeps at least this mixture weight. */
     val minLanguageWeight: Double = 0.05,
+    /**
+     * Minimum language mixture weight during next-word prediction when raw language evidence strongly favours one
+     * language (>= 0.90), preventing the secondary-language floor from scrambling 6-bit quantization ties.
+     */
+    val nextWordMinLanguageWeight: Double = 0.005,
     /** Log probability assigned to a word that a language does not contain (smoothing). */
     val oovLogProb: Double = -16.0,
 
@@ -94,6 +131,10 @@ data class EngineConfig(
     val completionBeam: Double = 8.0,
     /** Context successors (from `topNext`) considered for completions. */
     val contextSuccessors: Int = 256,
+    /** Use native context-conditioned `topCompletionsInto` for exact-prefix completions when supported by the model. */
+    val useExactPrefixCompletions: Boolean = true,
+    /** Number of exact-prefix context completions requested per language from `topCompletionsInto`. */
+    val exactPrefixCompletionsLimit: Int = 16,
     /** Next-word candidates gathered per language for empty input. */
     val nextWordCandidates: Int = 32,
 
@@ -136,6 +177,16 @@ data class EngineConfig(
     val deltaKnownLmMaxEditCost: Double = 6.0,
     /** [deltaKnownLmSlope] never lowers the margin below this. */
     val deltaKnownFloor: Double = 2.0,
+    /** Allow [deltaKnownLmSlope] relief when a lowercase input matches only an unlisted ALL-CAPS acronym. */
+    val acronymReliefEnabled: Boolean = false,
+    /** Minimum real-word margin for valid unlisted title-case proper names (`Daan`). */
+    val deltaName: Double = 6.0,
+    /** Context LM gap above which [deltaName] yields to a listed dictionary word (`near central | staton -> station`). */
+    val deltaNameMaxLmGap: Double = 8.5,
+    /** With touch coordinates, maximum extra channel cost of a boundary-tap substitution to receive forward-pass margin relief. */
+    val touchAmbiguityCost: Double = 0.65,
+    /** Forward-pass real-word margin discount (nats) for genuine touch-boundary substitutions (<= [touchAmbiguityCost]). */
+    val touchAmbiguityDiscount: Double = 1.0,
     /**
      * A typed word that is in a vocabulary but not a valid word ([WordLanguageModel.isValidWord] false for all its
      * surfaces: subtitle typos, OCR debris, truncations, but also chat slang no word list has) is replaced more
@@ -170,11 +221,18 @@ data class EngineConfig(
      * unfinished "grea" supports "great" rather than arguing against it).
      */
     val prefixMassExcludesTarget: Boolean = true,
+    /** Weight applied to exact-prefix completion mass competing against an unknown-word autocorrect on space. */
+    val prefixMassScale: Double = 0.25,
     /**
      * Autocorrect never replaces input with a word that is not valid; such words still explain the input. Free on dev
      * with the 1-per-million frequency rule of `tools/lm/lmtool/validity.py`.
      */
     val validTargetsOnly: Boolean = true,
+    /**
+     * Minimum context gain (`logPmix - unigramMix`) allowing an unflagged modern vocabulary word (len >= 5) to act
+     * as an autocorrect target for an unknown typo (`roamdap -> roadmap`, `standpu -> standup`). <= 0 disables.
+     */
+    val contextValidTargetMinGain: Double = 1.5,
     /**
      * Leave words that are not valid out of completions, corrections and next-word predictions (they are still shown
      * when typed exactly). Off: it cost 0.1 pp of dev KSR (chat words such as "wss" are not valid).
@@ -192,6 +250,11 @@ data class EngineConfig(
      * 35 switches with the n-gram models; 1 nat turns "they wed" into "we'd", 3 nats misses "ideeën", "skiën").
      */
     val surfaceSwitchMargin: Double = 2.0,
+    /**
+     * Surface-switch margin when the typed surface is unlisted (not in the curated word list) while the best surface
+     * of the same key form IS listed (e.g., `knieen -> knieën`). Invalid typed surfaces switch with 0 margin.
+     */
+    val surfaceSwitchMarginUnlisted: Double = 1.2,
     /**
      * Replace a typed word that is valid ([WordLanguageModel.isValidWord]) with a different word ([deltaKnown]: real-word
      * errors such as "then" for "than"). Other spellings of the typed word's own key form ([surfaceSwitchMargin]) are
@@ -271,6 +334,34 @@ data class EngineConfig(
     val reviseMaxTouchSubstitutionCost: Double = 1.5,
     /** Full-word interpretations of the previous word (best by left-context score) scored with the right context. */
     val reviseCandidates: Int = 24,
+    /** Revision margin when the committed word was UNKNOWN and the replacement is a listed dictionary word. */
+    val reviseMarginUnknown: Double = 5.5,
+    /** Include the next word in language-weight evidence during right-context revision. */
+    val reviseUseNextForLanguage: Boolean = true,
+    /** Frequency/context-aware slope shrinking [reviseMargin]/[reviseMarginShort] for listed/acronym real-word revisions. */
+    val reviseLmSlope: Double = 0.45,
+    /** Floor below which [reviseLmSlope] never lowers the revision margin. */
+    val reviseMarginFloor: Double = 4.2,
+    /** Revision margin when the engine itself autocorrected the previous word (re-decoding with right context). */
+    val reviseMarginAutocorrected: Double = 1.8,
+    /** Extra margin per nat of positive `extraCost` when revising an engine-autocorrected word. */
+    val reviseAutocorrectedExtraCostSlope: Double = 1.2,
+    /** Maximum extra channel cost when revising an engine-autocorrected word. */
+    val reviseAutocorrectedMaxExtraCost: Double = 2.5,
+    /** Minimum right-context gain when revising an engine-autocorrected word. */
+    val reviseMinRightGainAutocorrected: Double = 1.4,
+    /** Maximum extra channel cost when revising an UNKNOWN committed word with right context. */
+    val reviseMaxExtraCostUnknown: Double = 8.0,
+    /** With touch coordinates, max extra channel cost of a boundary-tap substitution to receive revision margin relief. */
+    val reviseTouchAmbiguityCost: Double = 1.25,
+    /** Revision margin discount (nats) for genuine touch-boundary substitutions (<= [reviseTouchAmbiguityCost]). */
+    val reviseTouchAmbiguityDiscount: Double = 1.8,
+    /** Minimum right-context gain for genuine touch-boundary substitutions (<= [reviseTouchAmbiguityCost]). */
+    val reviseMinRightGainTouchAmbiguous: Double = 0.85,
+    /** Slope shrinking revision margin on 1-edit listed substitutions when right-context gain exceeds 2.5 nats. */
+    val reviseRightGainSlope: Double = 0.6,
+    /** Allow right-context revision of single-letter adjacent-key slips (`o`, `k`, `u`, `j`) to English `"i"`. */
+    val reviseSingleLetterI: Boolean = true,
 
     // ---- personal words ----
     /**
@@ -279,6 +370,31 @@ data class EngineConfig(
      * for a protected literal that no lexicon contains.
      */
     val personalWordLogProb: Double = -9.0,
+
+    // ---- neural reranker (optional OKNR v1 model) ----
+    /** Enable neural reranking when a [org.florisboard.lib.prediction.neural.NeuralReranker] is attached. */
+    val neuralEnabled: Boolean = true,
+    /**
+     * Use centered additive residual scoring (`logP_ngram + beta * (z - mean(z))`, OOV delta = 0), matching Stage 2
+     * hybrid residual training with zero `exp`/`ln` overhead. False falls back to conditional log-softmax interpolation.
+     */
+    val neuralCenteredMode: Boolean = true,
+    /** Weight of neural residual for mid-sentence next-word prediction. */
+    val neuralNextWordWeight: Double = 0.55,
+    /** Weight of neural residual at sentence start (BOS). */
+    val neuralBosWeight: Double = 0.65,
+    /** Weight of neural residual for exact-prefix completions. */
+    val neuralCompletionWeight: Double = 0.65,
+    /** Weight of neural residual for full-word autocorrect / revision rescoring. */
+    val neuralAutocorrectWeight: Double = 0.10,
+    /** Logit temperature applied to neural scores. */
+    val neuralTemperature: Double = 1.0,
+    /** Number of top n-gram next-word candidates fetched per language and reranked when neural reranking is active. */
+    val neuralNextWordCandidates: Int = 48,
+    /** Maximum exact-prefix completion candidates reranked with the cached context vector. */
+    val neuralCompletionMaxCandidates: Int = 32,
+    /** Maximum full-word candidates rescored for autocorrect / revision with the cached context vector. */
+    val neuralAutocorrectMaxCandidates: Int = 24,
 
     // ---- display ----
     /** Candidates with a posterior below this do not count as alternatives for slot placement. */
@@ -290,6 +406,10 @@ data class EngineConfig(
      * probability against keystrokes saved per hit (0 = order by posterior).
      */
     val displaySavingsWeight: Double = 0.0,
+    /** Like [displaySavingsWeight], applied only to non-empty prefix completions (never next-word predictions). */
+    val completionDisplaySavingsWeight: Double = 0.0,
+    /** Penalty applied to edit>=1 non-autocorrect candidates in display slots so they don't steal exact completions. */
+    val editDisplayPenalty: Double = 1.5,
     /**
      * Rank the autocorrect target by posterior in the suggestion strip (but within the first three slots) instead
      * of always putting it in slot 0.
@@ -315,34 +435,68 @@ data class EngineConfig(
         "alpha" to alpha, "keySigma" to keySigma, "touchSigma" to touchSigma, "spatialFloor" to spatialFloor,
         "omissionCost" to omissionCost, "repeatOmissionCost" to repeatOmissionCost, "insertionCost" to insertionCost,
         "repeatInsertionCost" to repeatInsertionCost, "transpositionCost" to transpositionCost,
-        "firstLetterPenalty" to firstLetterPenalty, "maxEdits" to maxEdits, "maxEditsShort" to maxEditsShort,
+        "firstLetterPenalty" to firstLetterPenalty, "firstLetterOmissionPenalty" to firstLetterOmissionPenalty,
+        "firstLetterInsertionPenalty" to firstLetterInsertionPenalty,
+        "touchFirstLetterThreshold" to touchFirstLetterThreshold, "maxEdits" to maxEdits,
+        "maxEditsShort" to maxEditsShort, "shortMaxEdits2Cost" to shortMaxEdits2Cost,
+        "shortMaxEdits2TouchesOnly" to shortMaxEdits2TouchesOnly,
+        "shortMaxEdits2SameLengthOnly" to shortMaxEdits2SameLengthOnly,
+        "longRescueLength" to longRescueLength, "longRescueMaxEdits" to longRescueMaxEdits,
         "shortInputLength" to shortInputLength, "maxChannelCost" to maxChannelCost, "maxDecodeLength" to maxDecodeLength,
         "secondaryLanguageLogPrior" to secondaryLanguageLogPrior, "languageEvidenceWords" to languageEvidenceWords,
-        "languageEvidenceDecay" to languageEvidenceDecay, "languageEvidenceWeight" to languageEvidenceWeight,
-        "minLanguageWeight" to minLanguageWeight, "oovLogProb" to oovLogProb,
+        "languageEvidenceDecay" to languageEvidenceDecay, "languageEvidenceUnigramMix" to languageEvidenceUnigramMix,
+        "languageEvidenceWeight" to languageEvidenceWeight, "minLanguageWeight" to minLanguageWeight,
+        "nextWordMinLanguageWeight" to nextWordMinLanguageWeight, "oovLogProb" to oovLogProb,
         "completionLogPenalty" to completionLogPenalty, "completionEditPenalty" to completionEditPenalty,
         "completionsPerSubtree" to completionsPerSubtree,
         "maxCompletionSubtrees" to maxCompletionSubtrees, "completionBeam" to completionBeam,
-        "contextSuccessors" to contextSuccessors, "nextWordCandidates" to nextWordCandidates,
+        "contextSuccessors" to contextSuccessors, "useExactPrefixCompletions" to useExactPrefixCompletions,
+        "exactPrefixCompletionsLimit" to exactPrefixCompletionsLimit, "nextWordCandidates" to nextWordCandidates,
         "autocorrectEnabled" to autocorrectEnabled, "unknownWordLogProb" to unknownWordLogProb,
         "unknownWordPerLetterLogProb" to unknownWordPerLetterLogProb, "tauUnknown" to tauUnknown,
         "tauUnknownShort" to tauUnknownShort, "deltaKnown" to deltaKnown, "deltaKnownShort" to deltaKnownShort,
         "deltaKnownLmSlope" to deltaKnownLmSlope, "deltaKnownLmOffset" to deltaKnownLmOffset,
-        "deltaKnownFloor" to deltaKnownFloor, "deltaKnownUnigramGap" to deltaKnownUnigramGap,
+        "deltaKnownFloor" to deltaKnownFloor, "acronymReliefEnabled" to acronymReliefEnabled,
+        "deltaName" to deltaName, "deltaNameMaxLmGap" to deltaNameMaxLmGap, "touchAmbiguityCost" to touchAmbiguityCost,
+        "touchAmbiguityDiscount" to touchAmbiguityDiscount, "deltaKnownUnigramGap" to deltaKnownUnigramGap,
         "deltaKnownLmMaxEditCost" to deltaKnownLmMaxEditCost,
         "validityAware" to validityAware, "deltaInvalid" to deltaInvalid,
         "deltaInvalidShort" to deltaInvalidShort, "invalidAsUnknown" to invalidAsUnknown,
-        "prefixMassExcludesTarget" to prefixMassExcludesTarget, "validTargetsOnly" to validTargetsOnly,
+        "prefixMassExcludesTarget" to prefixMassExcludesTarget, "prefixMassScale" to prefixMassScale,
+        "validTargetsOnly" to validTargetsOnly, "contextValidTargetMinGain" to contextValidTargetMinGain,
         "dropInvalidSuggestions" to dropInvalidSuggestions,
         "minAutocorrectLength" to minAutocorrectLength, "minUnknownAutocorrectLength" to minUnknownAutocorrectLength,
-        "surfaceSwitchMargin" to surfaceSwitchMargin, "correctValidWords" to correctValidWords,
+        "surfaceSwitchMargin" to surfaceSwitchMargin, "surfaceSwitchMarginUnlisted" to surfaceSwitchMarginUnlisted,
+        "correctValidWords" to correctValidWords,
         "reviseEnabled" to reviseEnabled, "reviseMargin" to reviseMargin, "reviseMarginShort" to reviseMarginShort,
         "reviseInvalidShort" to reviseInvalidShort, "reviseTypedValidWords" to reviseTypedValidWords,
         "reviseMinRightGain" to reviseMinRightGain, "reviseMaxExtraCost" to reviseMaxExtraCost,
         "reviseMaxTouchSubstitutionCost" to reviseMaxTouchSubstitutionCost, "reviseCandidates" to reviseCandidates,
+        "reviseMarginUnknown" to reviseMarginUnknown, "reviseUseNextForLanguage" to reviseUseNextForLanguage,
+        "reviseLmSlope" to reviseLmSlope, "reviseMarginFloor" to reviseMarginFloor,
+        "reviseMarginAutocorrected" to reviseMarginAutocorrected,
+        "reviseAutocorrectedExtraCostSlope" to reviseAutocorrectedExtraCostSlope,
+        "reviseAutocorrectedMaxExtraCost" to reviseAutocorrectedMaxExtraCost,
+        "reviseMinRightGainAutocorrected" to reviseMinRightGainAutocorrected,
+        "reviseMaxExtraCostUnknown" to reviseMaxExtraCostUnknown,
+        "reviseTouchAmbiguityCost" to reviseTouchAmbiguityCost,
+        "reviseTouchAmbiguityDiscount" to reviseTouchAmbiguityDiscount,
+        "reviseMinRightGainTouchAmbiguous" to reviseMinRightGainTouchAmbiguous,
+        "reviseRightGainSlope" to reviseRightGainSlope,
+        "reviseSingleLetterI" to reviseSingleLetterI,
         "personalWordLogProb" to personalWordLogProb,
+        "neuralEnabled" to neuralEnabled, "neuralCenteredMode" to neuralCenteredMode,
+        "neuralNextWordWeight" to neuralNextWordWeight,
+        "neuralBosWeight" to neuralBosWeight, "neuralCompletionWeight" to neuralCompletionWeight,
+        "neuralAutocorrectWeight" to neuralAutocorrectWeight, "neuralTemperature" to neuralTemperature,
+        "neuralNextWordCandidates" to neuralNextWordCandidates,
+        "neuralCompletionMaxCandidates" to neuralCompletionMaxCandidates,
+        "neuralAutocorrectMaxCandidates" to neuralAutocorrectMaxCandidates,
         "negligibleProb" to negligibleProb, "maxCandidates" to maxCandidates,
-        "displaySavingsWeight" to displaySavingsWeight, "autocorrectRankedSlot" to autocorrectRankedSlot,
+        "displaySavingsWeight" to displaySavingsWeight,
+        "completionDisplaySavingsWeight" to completionDisplaySavingsWeight,
+        "editDisplayPenalty" to editDisplayPenalty,
+        "autocorrectRankedSlot" to autocorrectRankedSlot,
         "pendingLiteralSlot" to pendingLiteralSlot,
     )
 
@@ -366,16 +520,26 @@ data class EngineConfig(
             "repeatInsertionCost" to { c, v -> c.copy(repeatInsertionCost = d(v)) },
             "transpositionCost" to { c, v -> c.copy(transpositionCost = d(v)) },
             "firstLetterPenalty" to { c, v -> c.copy(firstLetterPenalty = d(v)) },
+            "firstLetterOmissionPenalty" to { c, v -> c.copy(firstLetterOmissionPenalty = d(v)) },
+            "firstLetterInsertionPenalty" to { c, v -> c.copy(firstLetterInsertionPenalty = d(v)) },
+            "touchFirstLetterThreshold" to { c, v -> c.copy(touchFirstLetterThreshold = d(v)) },
             "maxEdits" to { c, v -> c.copy(maxEdits = i(v)) },
             "maxEditsShort" to { c, v -> c.copy(maxEditsShort = i(v)) },
+            "shortMaxEdits2Cost" to { c, v -> c.copy(shortMaxEdits2Cost = d(v)) },
+            "shortMaxEdits2TouchesOnly" to { c, v -> c.copy(shortMaxEdits2TouchesOnly = b(v)) },
+            "shortMaxEdits2SameLengthOnly" to { c, v -> c.copy(shortMaxEdits2SameLengthOnly = b(v)) },
+            "longRescueLength" to { c, v -> c.copy(longRescueLength = i(v)) },
+            "longRescueMaxEdits" to { c, v -> c.copy(longRescueMaxEdits = i(v)) },
             "shortInputLength" to { c, v -> c.copy(shortInputLength = i(v)) },
             "maxChannelCost" to { c, v -> c.copy(maxChannelCost = d(v)) },
             "maxDecodeLength" to { c, v -> c.copy(maxDecodeLength = i(v)) },
             "secondaryLanguageLogPrior" to { c, v -> c.copy(secondaryLanguageLogPrior = d(v)) },
             "languageEvidenceWords" to { c, v -> c.copy(languageEvidenceWords = i(v)) },
             "languageEvidenceDecay" to { c, v -> c.copy(languageEvidenceDecay = d(v)) },
+            "languageEvidenceUnigramMix" to { c, v -> c.copy(languageEvidenceUnigramMix = d(v)) },
             "languageEvidenceWeight" to { c, v -> c.copy(languageEvidenceWeight = d(v)) },
             "minLanguageWeight" to { c, v -> c.copy(minLanguageWeight = d(v)) },
+            "nextWordMinLanguageWeight" to { c, v -> c.copy(nextWordMinLanguageWeight = d(v)) },
             "oovLogProb" to { c, v -> c.copy(oovLogProb = d(v)) },
             "completionLogPenalty" to { c, v -> c.copy(completionLogPenalty = d(v)) },
             "completionEditPenalty" to { c, v -> c.copy(completionEditPenalty = d(v)) },
@@ -383,6 +547,8 @@ data class EngineConfig(
             "maxCompletionSubtrees" to { c, v -> c.copy(maxCompletionSubtrees = i(v)) },
             "completionBeam" to { c, v -> c.copy(completionBeam = d(v)) },
             "contextSuccessors" to { c, v -> c.copy(contextSuccessors = i(v)) },
+            "useExactPrefixCompletions" to { c, v -> c.copy(useExactPrefixCompletions = b(v)) },
+            "exactPrefixCompletionsLimit" to { c, v -> c.copy(exactPrefixCompletionsLimit = i(v)) },
             "nextWordCandidates" to { c, v -> c.copy(nextWordCandidates = i(v)) },
             "autocorrectEnabled" to { c, v -> c.copy(autocorrectEnabled = b(v)) },
             "unknownWordLogProb" to { c, v -> c.copy(unknownWordLogProb = d(v)) },
@@ -394,6 +560,11 @@ data class EngineConfig(
             "deltaKnownLmSlope" to { c, v -> c.copy(deltaKnownLmSlope = d(v)) },
             "deltaKnownLmOffset" to { c, v -> c.copy(deltaKnownLmOffset = d(v)) },
             "deltaKnownFloor" to { c, v -> c.copy(deltaKnownFloor = d(v)) },
+            "acronymReliefEnabled" to { c, v -> c.copy(acronymReliefEnabled = b(v)) },
+            "deltaName" to { c, v -> c.copy(deltaName = d(v)) },
+            "deltaNameMaxLmGap" to { c, v -> c.copy(deltaNameMaxLmGap = d(v)) },
+            "touchAmbiguityCost" to { c, v -> c.copy(touchAmbiguityCost = d(v)) },
+            "touchAmbiguityDiscount" to { c, v -> c.copy(touchAmbiguityDiscount = d(v)) },
             "deltaKnownUnigramGap" to { c, v -> c.copy(deltaKnownUnigramGap = b(v)) },
             "deltaKnownLmMaxEditCost" to { c, v -> c.copy(deltaKnownLmMaxEditCost = d(v)) },
             "validityAware" to { c, v -> c.copy(validityAware = b(v)) },
@@ -401,11 +572,14 @@ data class EngineConfig(
             "deltaInvalidShort" to { c, v -> c.copy(deltaInvalidShort = d(v)) },
             "invalidAsUnknown" to { c, v -> c.copy(invalidAsUnknown = b(v)) },
             "prefixMassExcludesTarget" to { c, v -> c.copy(prefixMassExcludesTarget = b(v)) },
+            "prefixMassScale" to { c, v -> c.copy(prefixMassScale = d(v)) },
             "validTargetsOnly" to { c, v -> c.copy(validTargetsOnly = b(v)) },
+            "contextValidTargetMinGain" to { c, v -> c.copy(contextValidTargetMinGain = d(v)) },
             "dropInvalidSuggestions" to { c, v -> c.copy(dropInvalidSuggestions = b(v)) },
             "minAutocorrectLength" to { c, v -> c.copy(minAutocorrectLength = i(v)) },
             "minUnknownAutocorrectLength" to { c, v -> c.copy(minUnknownAutocorrectLength = i(v)) },
             "surfaceSwitchMargin" to { c, v -> c.copy(surfaceSwitchMargin = d(v)) },
+            "surfaceSwitchMarginUnlisted" to { c, v -> c.copy(surfaceSwitchMarginUnlisted = d(v)) },
             "correctValidWords" to { c, v -> c.copy(correctValidWords = b(v)) },
             "reviseEnabled" to { c, v -> c.copy(reviseEnabled = b(v)) },
             "reviseMargin" to { c, v -> c.copy(reviseMargin = d(v)) },
@@ -416,10 +590,36 @@ data class EngineConfig(
             "reviseMaxExtraCost" to { c, v -> c.copy(reviseMaxExtraCost = d(v)) },
             "reviseMaxTouchSubstitutionCost" to { c, v -> c.copy(reviseMaxTouchSubstitutionCost = d(v)) },
             "reviseCandidates" to { c, v -> c.copy(reviseCandidates = i(v)) },
+            "reviseMarginUnknown" to { c, v -> c.copy(reviseMarginUnknown = d(v)) },
+            "reviseUseNextForLanguage" to { c, v -> c.copy(reviseUseNextForLanguage = b(v)) },
+            "reviseLmSlope" to { c, v -> c.copy(reviseLmSlope = d(v)) },
+            "reviseMarginFloor" to { c, v -> c.copy(reviseMarginFloor = d(v)) },
+            "reviseMarginAutocorrected" to { c, v -> c.copy(reviseMarginAutocorrected = d(v)) },
+            "reviseAutocorrectedExtraCostSlope" to { c, v -> c.copy(reviseAutocorrectedExtraCostSlope = d(v)) },
+            "reviseAutocorrectedMaxExtraCost" to { c, v -> c.copy(reviseAutocorrectedMaxExtraCost = d(v)) },
+            "reviseMinRightGainAutocorrected" to { c, v -> c.copy(reviseMinRightGainAutocorrected = d(v)) },
+            "reviseMaxExtraCostUnknown" to { c, v -> c.copy(reviseMaxExtraCostUnknown = d(v)) },
+            "reviseTouchAmbiguityCost" to { c, v -> c.copy(reviseTouchAmbiguityCost = d(v)) },
+            "reviseTouchAmbiguityDiscount" to { c, v -> c.copy(reviseTouchAmbiguityDiscount = d(v)) },
+            "reviseMinRightGainTouchAmbiguous" to { c, v -> c.copy(reviseMinRightGainTouchAmbiguous = d(v)) },
+            "reviseRightGainSlope" to { c, v -> c.copy(reviseRightGainSlope = d(v)) },
+            "reviseSingleLetterI" to { c, v -> c.copy(reviseSingleLetterI = b(v)) },
             "personalWordLogProb" to { c, v -> c.copy(personalWordLogProb = d(v)) },
+            "neuralEnabled" to { c, v -> c.copy(neuralEnabled = b(v)) },
+            "neuralCenteredMode" to { c, v -> c.copy(neuralCenteredMode = b(v)) },
+            "neuralNextWordWeight" to { c, v -> c.copy(neuralNextWordWeight = d(v)) },
+            "neuralBosWeight" to { c, v -> c.copy(neuralBosWeight = d(v)) },
+            "neuralCompletionWeight" to { c, v -> c.copy(neuralCompletionWeight = d(v)) },
+            "neuralAutocorrectWeight" to { c, v -> c.copy(neuralAutocorrectWeight = d(v)) },
+            "neuralTemperature" to { c, v -> c.copy(neuralTemperature = d(v)) },
+            "neuralNextWordCandidates" to { c, v -> c.copy(neuralNextWordCandidates = i(v)) },
+            "neuralCompletionMaxCandidates" to { c, v -> c.copy(neuralCompletionMaxCandidates = i(v)) },
+            "neuralAutocorrectMaxCandidates" to { c, v -> c.copy(neuralAutocorrectMaxCandidates = i(v)) },
             "negligibleProb" to { c, v -> c.copy(negligibleProb = d(v)) },
             "maxCandidates" to { c, v -> c.copy(maxCandidates = i(v)) },
             "displaySavingsWeight" to { c, v -> c.copy(displaySavingsWeight = d(v)) },
+            "completionDisplaySavingsWeight" to { c, v -> c.copy(completionDisplaySavingsWeight = d(v)) },
+            "editDisplayPenalty" to { c, v -> c.copy(editDisplayPenalty = d(v)) },
             "autocorrectRankedSlot" to { c, v -> c.copy(autocorrectRankedSlot = b(v)) },
             "pendingLiteralSlot" to { c, v -> c.copy(pendingLiteralSlot = i(v)) },
         )

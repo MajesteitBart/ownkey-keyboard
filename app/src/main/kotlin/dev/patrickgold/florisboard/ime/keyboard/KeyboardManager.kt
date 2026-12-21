@@ -372,8 +372,10 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
             // A tapped suggestion is not typed letter by letter: it is never revised and ends the revision chain.
             forgetWordRevision()
         }
-        scope.launch {
-            candidate.sourceProvider?.notifySuggestionAccepted(subtypeManager.activeSubtype, candidate)
+        if (origin != CandidateCommitOrigin.AUTO_COMMIT) {
+            scope.launch {
+                candidate.sourceProvider?.notifySuggestionAccepted(subtypeManager.activeSubtype, candidate)
+            }
         }
         when (candidate) {
             is ClipboardSuggestionCandidate -> editorInstance.commitClipboardItem(candidate.clipboardItem)
@@ -802,9 +804,15 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
             return
         }
         forgetWordRevision()
+        val contentBeforeDelete = editorInstance.activeContent
         revertPreviouslyAcceptedCandidate()
         editorInstance.deleteBackwards(unit)
-        if (unit == OperationUnit.CHARACTERS) TapTrail.removeLast() else TapTrail.clear()
+        if (unit == OperationUnit.CHARACTERS && !contentBeforeDelete.selection.isSelectionMode) {
+            val deletedChar = contentBeforeDelete.textBeforeSelection.lastOrNull()
+            if (deletedChar != null) TapTrail.removeLastIfMatches(deletedChar) else TapTrail.clear()
+        } else {
+            TapTrail.clear()
+        }
     }
 
     /**
@@ -1255,6 +1263,7 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
                         commitCandidate(it, origin = CandidateCommitOrigin.AUTO_COMMIT)
                     }
                     val text = data.asString(isForDisplay = false)
+                    TapTrail.clear()
                     TypingSpeedMetrics.recordTextInput(text)
                     editorInstance.commitText(text)
                     return@batchEdit
@@ -1267,6 +1276,7 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
                         KeyType.CHARACTER,
                         KeyType.NUMERIC -> {
                             val text = data.asString(isForDisplay = false)
+                            TapTrail.clear()
                             TypingSpeedMetrics.recordTextInput(text)
                             editorInstance.commitText(text)
                         }
@@ -1274,6 +1284,7 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
                             KeyCode.PHONE_PAUSE,
                             KeyCode.PHONE_WAIT -> {
                                 val text = data.asString(isForDisplay = false)
+                                TapTrail.clear()
                                 editorInstance.commitText(text)
                             }
                         }
@@ -1285,6 +1296,8 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
                                 nlpManager.autoCommitCandidateFor(editorInstance.activeContent, trigger = text)?.let {
                                     commitCandidate(it, origin = CandidateCommitOrigin.AUTO_COMMIT)
                                 }
+                                TapTrail.clear()
+                            } else if (!TapTrail.isWordText(text)) {
                                 TapTrail.clear()
                             }
                             TypingSpeedMetrics.recordTextInput(text)
