@@ -1,0 +1,3 @@
+• Added an on-device bilingual neural reranker for better English and Dutch next-word predictions, completions, and autocorrect
+• Upgraded the prediction decoder, tap geometry, and missed-space splitting
+• Major battery life fixes: stopped background polling, idle keyboard and dictation work, redundant disk writes, and repeated startup model checks

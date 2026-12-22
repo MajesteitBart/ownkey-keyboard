@@ -2,6 +2,20 @@
 
 This file lists notable changes to Ownkey Keyboard. Version numbers match the [GitHub releases](https://github.com/MajesteitBart/ownkey-keyboard/releases). Ownkey is a fork of FlorisBoard 0.6.0-alpha02. For changes before the fork, see [FlorisBoard's releases](https://github.com/florisboard/florisboard/releases).
 
+## 0.13.0 (2026-12-22)
+
+Version code 129.
+
+### Added
+- On-device bilingual neural reranker (`reranker.bin`) for English and Dutch next-word predictions, completions, and autocorrect ([#31](https://github.com/MajesteitBart/ownkey-keyboard/pull/31)). The compact INT8 model is memory-mapped directly from the app file without internet access and shares its recent sentence cache across background threads so typing stays fast.
+
+### Changed
+- Upgraded the n-gram decoder, tap geometry tracking, missed-space splitting, and personal phrase indexing for faster, more accurate suggestions ([#31](https://github.com/MajesteitBart/ownkey-keyboard/pull/31)).
+- The app is slightly larger, about 113 MB on arm64 phones, because it bundles the uncompressed bilingual neural reranker alongside the English and Dutch n-gram models ([#31](https://github.com/MajesteitBart/ownkey-keyboard/pull/31)).
+
+### Fixed
+- Major battery drain fixes across Settings, Setup, keyboard lifecycle, theming, voice dictation, and prediction ([#30](https://github.com/MajesteitBart/ownkey-keyboard/pull/30), [#31](https://github.com/MajesteitBart/ownkey-keyboard/pull/31)): stopped background polling after opening Settings or Setup, paused Compose work while the keyboard is hidden, removed unused cursor update requests and per-word toolbar disk writes, batched learned-word saves, stopped idle offline dictation processes, and skipped repeated full-file hashing of verified offline speech models on startup.
+
 ## 0.12.1 (2026-11-17)
 
 Version code 128.

@@ -1,6 +1,7 @@
 # Progress
 
 ## What Changed
+- 2026-12-22: 0.13.0 adds the on-device bilingual neural reranker (`reranker.bin`), upgraded decoder and tap geometry, cross-thread KV/context cache sharing, and battery drain fixes across polling, IME lifecycle, theming, offline ASR, and NLP (#30, #31).
 - 2026-11-17: 0.12.1 keeps the bottom key row above Android's hide-keyboard arrow and keyboard switcher on phones that report too little space for them, such as some Motorola phones with Android 15 (#28, #29).
 - 2026-11-08: 0.12.0 ships the n-gram prediction and autocorrect engine for English, Dutch and Dutch with English (#27). Phone benchmark: 1.33x Gboard keystroke savings and 0.43x Gboard word error rate after typos. [Decisions](../projects/autocorrect-engine/decisions.md).
 - 2026-10-29: 0.11.0 ships the minimal redesign of settings and keyboard (#24), the English-only UI, voice-bar rewrite and language buttons, and reorganized AI settings (#23). Wear OS support is removed. [Minimal redesign delivery](../projects/minimal-redesign/).
